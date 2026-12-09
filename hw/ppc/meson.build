@@ -94,6 +94,7 @@ ppc_ss.add(when: 'CONFIG_PEGASOS', if_true: files('pegasos.c'))
 # Xbox 360
 ppc_ss.add(when: 'CONFIG_XBOX360', if_true: files(
   'xbox360_sata.c',
+  'xbox360_enet.c',
 ))
 
 ppc_ss.add(when: 'CONFIG_VOF', if_true: files('vof.c'))
