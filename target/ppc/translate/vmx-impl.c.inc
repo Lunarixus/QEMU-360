@@ -326,12 +326,52 @@ static bool do_vmrg(DisasContext *ctx, arg_VX *a,
     return true;
 }
 
+/*
+ * Word merges inline on Xenon: high merge (a0 b0 a1 b1) from the high
+ * doublewords, low merge (a2 b2 a3 b3) from the low ones, words in
+ * big-endian element order.
+ */
+static bool do_vmrgw(DisasContext *ctx, arg_VX *a, bool high,
+                     void (*helper)(TCGv_ptr, TCGv_ptr, TCGv_ptr))
+{
+    TCGv_i64 x, y, h, l;
+
+    if (!xenon_ab(ctx)) {
+        return do_vmrg(ctx, a, helper);
+    }
+    REQUIRE_VECTOR(ctx);
+    x = tcg_temp_new_i64();
+    y = tcg_temp_new_i64();
+    h = tcg_temp_new_i64();
+    l = tcg_temp_new_i64();
+    get_avr64(x, a->vra, high);
+    get_avr64(y, a->vrb, high);
+    tcg_gen_shri_i64(h, y, 32);
+    tcg_gen_deposit_i64(h, x, h, 0, 32);        /* x.hi : y.hi */
+    tcg_gen_deposit_i64(l, y, x, 32, 32);       /* x.lo : y.lo */
+    set_avr64(a->vrt, h, true);
+    set_avr64(a->vrt, l, false);
+    return true;
+}
+
+static bool do_vmrghw(DisasContext *ctx, arg_VX *a,
+                      void (*helper)(TCGv_ptr, TCGv_ptr, TCGv_ptr))
+{
+    return do_vmrgw(ctx, a, true, helper);
+}
+
+static bool do_vmrglw(DisasContext *ctx, arg_VX *a,
+                      void (*helper)(TCGv_ptr, TCGv_ptr, TCGv_ptr))
+{
+    return do_vmrgw(ctx, a, false, helper);
+}
+
 TRANS_FLAGS(ALTIVEC, VMRGHB, do_vmrg, gen_helper_VMRGHB);
 TRANS_FLAGS(ALTIVEC, VMRGHH, do_vmrg, gen_helper_VMRGHH);
-TRANS_FLAGS(ALTIVEC, VMRGHW, do_vmrg, gen_helper_VMRGHW);
+TRANS_FLAGS(ALTIVEC, VMRGHW, do_vmrghw, gen_helper_VMRGHW);
 TRANS_FLAGS(ALTIVEC, VMRGLB, do_vmrg, gen_helper_VMRGLB);
 TRANS_FLAGS(ALTIVEC, VMRGLH, do_vmrg, gen_helper_VMRGLH);
-TRANS_FLAGS(ALTIVEC, VMRGLW, do_vmrg, gen_helper_VMRGLW);
+TRANS_FLAGS(ALTIVEC, VMRGLW, do_vmrglw, gen_helper_VMRGLW);
 
 static bool do_vx_vaddsubm(DisasContext *ctx, arg_VX *a, MemOp vece,
                            void (*gen_op)(unsigned, uint32_t, uint32_t,
@@ -1917,6 +1957,26 @@ static void gen_vsldoi(DisasContext *ctx)
     TCGv_i32 sh;
     if (unlikely(!ctx->altivec_enabled)) {
         gen_exception(ctx, POWERPC_EXCP_VPU);
+        return;
+    }
+    if (xenon_ab(ctx)) {
+        /* (VA:VB) << 8*sh, top 128 bits, inline (as the VMX128 form) */
+        unsigned vsh = VSH(ctx->opcode), idx = vsh >> 3, bs = (vsh & 7) * 8;
+        TCGv_i64 wd[4], hi = tcg_temp_new_i64(), lo = tcg_temp_new_i64();
+        for (int i = 0; i < 4; i++) {
+            wd[i] = tcg_temp_new_i64();
+            get_avr64(wd[i], i < 2 ? rA(ctx->opcode) : rB(ctx->opcode),
+                      !(i & 1));
+        }
+        if (bs) {
+            tcg_gen_extract2_i64(hi, wd[idx + 1], wd[idx], 64 - bs);
+            tcg_gen_extract2_i64(lo, wd[idx + 2], wd[idx + 1], 64 - bs);
+        } else {
+            tcg_gen_mov_i64(hi, wd[idx]);
+            tcg_gen_mov_i64(lo, wd[idx + 1]);
+        }
+        set_avr64(rD(ctx->opcode), hi, true);
+        set_avr64(rD(ctx->opcode), lo, false);
         return;
     }
     ra = gen_avr_ptr(rA(ctx->opcode));

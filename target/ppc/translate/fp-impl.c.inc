@@ -758,11 +758,45 @@ static void gen_mtfsfi(DisasContext *ctx)
     gen_helper_fpscr_check_status(tcg_env);
 }
 
+/*
+ * Single -> double for lfs*: normal singles inline (sign | exp + 896 |
+ * mantissa << 29, as helper_todouble computes them); zero, denormals,
+ * Inf and NaN call the helper.
+ */
+static void gen_todouble(TCGv_i64 dest, TCGv_i32 src)
+{
+    TCGLabel *slow = gen_new_label(), *done = gen_new_label();
+    TCGv_i32 t = tcg_temp_new_i32();
+    TCGv_i64 x = tcg_temp_new_i64(), y = tcg_temp_new_i64();
+
+    TCGLabel *zero = gen_new_label();
+
+    tcg_gen_andi_i32(t, src, 0x7fffffff);
+    tcg_gen_brcondi_i32(TCG_COND_EQ, t, 0, zero);
+    tcg_gen_subi_i32(t, t, 0x00800000);
+    tcg_gen_brcondi_i32(TCG_COND_GEU, t, 0x7f000000, slow);
+    tcg_gen_extu_i32_i64(x, src);
+    tcg_gen_andi_i64(y, x, 0x7fffffff);
+    tcg_gen_shli_i64(y, y, 29);
+    tcg_gen_addi_i64(y, y, 896ull << 52);
+    tcg_gen_andi_i64(x, x, 0x80000000);
+    tcg_gen_shli_i64(x, x, 32);
+    tcg_gen_or_i64(dest, x, y);
+    tcg_gen_br(done);
+    gen_set_label(zero);                    /* +-0: just the sign */
+    tcg_gen_extu_i32_i64(x, src);
+    tcg_gen_shli_i64(dest, x, 32);
+    tcg_gen_br(done);
+    gen_set_label(slow);
+    gen_helper_todouble(dest, src);
+    gen_set_label(done);
+}
+
 static void gen_qemu_ld32fs(DisasContext *ctx, TCGv_i64 dest, TCGv addr)
 {
     TCGv_i32 tmp = tcg_temp_new_i32();
     tcg_gen_qemu_ld_i32(tmp, addr, ctx->mem_idx, DEF_MEMOP(MO_UL));
-    gen_helper_todouble(dest, tmp);
+    gen_todouble(dest, tmp);
 }
 
 /* lfdepx (external PID lfdx) */
@@ -901,10 +935,43 @@ static void glue(gen_, name##x)(DisasContext *ctx)                            \
     gen_qemu_##stop(ctx, t0, EA);                                             \
 }
 
+/*
+ * Double -> single for stfs*: with a double exponent above 896 the ISA
+ * conversion is pure bit selection (bits 63-62 and 58-29, Inf/NaN
+ * included), as in helper_tosingle; only smaller values (zero, single
+ * denormals) call the helper.
+ */
+static void gen_tosingle(TCGv_i32 dest, TCGv_i64 src)
+{
+    TCGLabel *slow = gen_new_label(), *done = gen_new_label();
+    TCGv_i64 e = tcg_temp_new_i64(), a = tcg_temp_new_i64();
+    TCGv_i64 b = tcg_temp_new_i64();
+
+    TCGLabel *zero = gen_new_label();
+
+    tcg_gen_extract_i64(e, src, 52, 11);
+    tcg_gen_brcondi_i64(TCG_COND_LTU, e, 874, zero);
+    tcg_gen_brcondi_i64(TCG_COND_LEU, e, 896, slow);
+    tcg_gen_extract_i64(a, src, 29, 30);
+    tcg_gen_shri_i64(b, src, 32);
+    tcg_gen_andi_i64(b, b, 0xc0000000);
+    tcg_gen_or_i64(a, a, b);
+    tcg_gen_extrl_i64_i32(dest, a);
+    tcg_gen_br(done);
+    gen_set_label(zero);        /* zero or below single denormals: sign only */
+    tcg_gen_shri_i64(a, src, 32);
+    tcg_gen_andi_i64(a, a, 0x80000000);
+    tcg_gen_extrl_i64_i32(dest, a);
+    tcg_gen_br(done);
+    gen_set_label(slow);
+    gen_helper_tosingle(dest, src);
+    gen_set_label(done);
+}
+
 static void gen_qemu_st32fs(DisasContext *ctx, TCGv_i64 src, TCGv addr)
 {
     TCGv_i32 tmp = tcg_temp_new_i32();
-    gen_helper_tosingle(tmp, src);
+    gen_tosingle(tmp, src);
     tcg_gen_qemu_st_i32(tmp, addr, ctx->mem_idx, DEF_MEMOP(MO_UL));
 }
 

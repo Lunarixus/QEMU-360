@@ -1877,14 +1877,12 @@ void HELPER(vsldoi)(ppc_avr_t *r, ppc_avr_t *a, ppc_avr_t *b, uint32_t shift)
 void HELPER(vslo)(ppc_avr_t *r, ppc_avr_t *a, ppc_avr_t *b)
 {
     int sh = (b->VsrB(0xf) >> 3) & 0xf;
+    /* one 128-bit shift */
+    unsigned __int128 v = ((unsigned __int128)a->VsrD(0) << 64) | a->VsrD(1);
 
-#if HOST_BIG_ENDIAN
-    memmove(&r->u8[0], &a->u8[sh], 16 - sh);
-    memset(&r->u8[16 - sh], 0, sh);
-#else
-    memmove(&r->u8[sh], &a->u8[0], 16 - sh);
-    memset(&r->u8[0], 0, sh);
-#endif
+    v <<= sh * 8;
+    r->VsrD(0) = v >> 64;
+    r->VsrD(1) = v;
 }
 
 #if HOST_BIG_ENDIAN
@@ -2097,14 +2095,11 @@ XXBLEND(D, 64)
 void HELPER(vsro)(ppc_avr_t *r, ppc_avr_t *a, ppc_avr_t *b)
 {
     int sh = (b->VsrB(0xf) >> 3) & 0xf;
+    unsigned __int128 v = ((unsigned __int128)a->VsrD(0) << 64) | a->VsrD(1);
 
-#if HOST_BIG_ENDIAN
-    memmove(&r->u8[sh], &a->u8[0], 16 - sh);
-    memset(&r->u8[0], 0, sh);
-#else
-    memmove(&r->u8[0], &a->u8[sh], 16 - sh);
-    memset(&r->u8[16 - sh], 0, sh);
-#endif
+    v >>= sh * 8;
+    r->VsrD(0) = v >> 64;
+    r->VsrD(1) = v;
 }
 
 void HELPER(vsumsws)(CPUPPCState *env, ppc_avr_t *r, ppc_avr_t *a, ppc_avr_t *b)
