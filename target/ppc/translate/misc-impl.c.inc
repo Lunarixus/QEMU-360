@@ -191,6 +191,45 @@ static bool do_mtmsr(DisasContext *ctx, arg_X_rs_l *a, bool is_mtmsrd)
     t1 = tcg_temp_new();
     translator_io_start(&ctx->base);
 
+    /*
+     * Xbox 360: mtmsrd rS,1 (EE/RI only) brackets every kernel spinlock.
+     * Neither bit feeds hflags, so update MSR inline, re-evaluate interrupt
+     * delivery (lock-free unless the request changes) and chain on; an
+     * interrupt that became deliverable is taken at the next TB entry
+     * (cpu_interrupt sets the exit request).  X360_MTMSRD_HELPER=1 keeps
+     * the helper + exit path.
+     */
+    if (a->l && is_mtmsrd) {
+        static int inline_l1 = -1;
+        if (inline_l1 < 0) {
+            inline_l1 = !getenv("X360_MTMSRD_HELPER");
+        }
+        if (inline_l1) {
+            /*
+             * Clearing EE (spinlock acquire) cannot make an interrupt
+             * deliverable, so translation continues, as for wrteei 0; a
+             * HARD request left set while masked only costs a spurious
+             * exit.  Setting EE re-evaluates delivery and ends the TB so
+             * a pending interrupt is taken right after this insn.
+             */
+            TCGLabel *masked = gen_new_label();
+            mask &= (1ULL << MSR_RI) | (1ULL << MSR_EE);
+            tcg_gen_andi_tl(t0, cpu_gpr[a->rs], mask);
+            tcg_gen_andi_tl(cpu_msr, cpu_msr, ~mask);
+            tcg_gen_or_tl(cpu_msr, cpu_msr, t0);
+            tcg_gen_brcondi_tl(TCG_COND_TSTEQ, t0, 1ULL << MSR_EE, masked);
+            gen_update_nip(ctx, ctx->base.pc_next);
+            gen_helper_ppc_maybe_interrupt(tcg_env);
+            if (tb_cflags(ctx->base.tb) & CF_NO_GOTO_PTR) {
+                tcg_gen_exit_tb(NULL, 0);
+            } else {
+                tcg_gen_lookup_and_goto_ptr();
+            }
+            gen_set_label(masked);
+            return true;
+        }
+    }
+
     if (a->l) {
         /* L=1 form only updates EE and RI */
         mask &= (1ULL << MSR_RI) | (1ULL << MSR_EE);
