@@ -1177,6 +1177,14 @@ static void ehci_opreg_write(void *ptr, hwaddr addr,
     *mmio = val;
     trace_usb_ehci_opreg_change(addr + s->opregbase, addr2str(addr),
                                 *mmio, old);
+    if (addr == USBINTR) {
+        /*
+         * The interrupt line is USBSTS & USBINTR: unmasking a status bit
+         * that is already set (e.g. IAA raised while a driver had masked
+         * interrupts) interrupts at once, not at the next status change.
+         */
+        ehci_update_irq(s);
+    }
 }
 
 /*
