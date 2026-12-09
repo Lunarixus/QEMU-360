@@ -18,6 +18,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "exec/tb-native.h"
 #include "exec/x360-stats.h"
 #include "qemu/qemu-print.h"
 #include "qapi/error.h"
@@ -680,8 +681,21 @@ static inline void tb_add_jump(TranslationBlock *tb, int n,
         goto out_unlock_next;
     }
 
+    /*
+     * Native (xrec) TBs keep some guest registers in host registers across
+     * chained jumps: into another native TB at its warm entry; never into
+     * a TCG TB, which reads them from env (the unchained exit stores them).
+     */
+    uintptr_t dest = (uintptr_t)tb_next->tc.ptr;
+    if (tb->native && tb_native_warm_off) {
+        if (!tb_next->native) {
+            qatomic_set(&tb->jmp_dest[n], (uintptr_t)NULL);
+            goto out_unlock_next;
+        }
+        dest += tb_native_warm_off;
+    }
     /* patch the native jump address */
-    tb_set_jmp_target(tb, n, (uintptr_t)tb_next->tc.ptr);
+    tb_set_jmp_target(tb, n, dest);
 
     /* add in TB jmp list */
     tb->jmp_list_next[n] = tb_next->jmp_list_head;

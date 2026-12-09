@@ -19,6 +19,8 @@
 
 #include "qemu/osdep.h"
 #include "exec/x360-stats.h"
+#include "exec/tb-native.h"
+#include "qemu/cacheflush.h"
 
 #include "trace.h"
 #include "disas/disas.h"
@@ -258,6 +260,11 @@ static int setjmp_gen_code(CPUArchState *env, TranslationBlock *tb,
     return tcg_gen_code(tcg_ctx, tb, pc);
 }
 
+uintptr_t tb_native_warm_off;
+int (*tcg_native_translate)(CPUState *cs, TranslationBlock *tb, void *buf,
+                            void *end, uint64_t pc, void *host_pc,
+                            int *tcg_insns);
+
 /* Called with mmap_lock held for user mode emulation.  */
 TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
 {
@@ -268,6 +275,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
     int gen_code_size, search_size, max_insns;
     int64_t ti;
     void *host_pc;
+    bool native = false;
 
     assert_memory_lock();
     qemu_thread_jit_write();
@@ -309,6 +317,7 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
     tb->cs_base = s.cs_base;
     tb->flags = s.flags;
     tb->cflags = s.cflags;
+    tb->native = false;
     tb_set_page_addr0(tb, phys_pc);
     tb_set_page_addr1(tb, -1);
     if (phys_pc != -1) {
@@ -321,6 +330,29 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
  restart_translate:
     trace_translate_block(tb, s.pc, tb->tc.ptr);
 
+    if (tcg_native_translate && phys_pc != -1 &&
+        !(s.cflags & (CF_USE_ICOUNT | CF_NOIRQ | CF_SINGLE_STEP | CF_BP_PAGE |
+                      CF_MEMI_ONLY | CF_COUNT_MASK))) {
+        int tcg_insns = 0;
+        int n = tcg_native_translate(cpu, tb, gen_code_buf,
+                                     tcg_ctx->code_gen_highwater, s.pc,
+                                     host_pc, &tcg_insns);
+        if (n == -1) {
+            tb_unlock_pages(tb);
+            tcg_ctx->gen_tb = NULL;
+            goto buffer_overflow;
+        }
+        if (n == -2 && tcg_insns > 0 && tcg_insns < max_insns) {
+            max_insns = tcg_insns;
+        }
+        if (n > 0) {
+            flush_idcache_range((uintptr_t)tcg_splitwx_to_rx(gen_code_buf),
+                                (uintptr_t)gen_code_buf, n);
+            gen_code_size = n;
+            native = true;
+            goto native_done;
+        }
+    }
     gen_code_size = setjmp_gen_code(env, tb, s.pc, host_pc, &max_insns, &ti);
     if (unlikely(gen_code_size < 0)) {
         switch (gen_code_size) {
@@ -386,7 +418,9 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
             g_assert_not_reached();
         }
     }
+native_done:
     tcg_ctx->gen_tb = NULL;
+    tb->native = native;
 
     search_size = encode_search(tb, (void *)gen_code_buf + gen_code_size);
     if (unlikely(search_size < 0)) {
@@ -423,9 +457,9 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
                 init = true;
             }
             qemu_mutex_lock(&lock);
-            fprintf(tbmap, "%" PRIxPTR " %x %" PRIx64 "\n",
+            fprintf(tbmap, "%" PRIxPTR " %x %" PRIx64 "%s\n",
                     (uintptr_t)tcg_splitwx_to_rx(gen_code_buf),
-                    gen_code_size, (uint64_t)s.pc);
+                    gen_code_size, (uint64_t)s.pc, native ? " x" : "");
             qemu_mutex_unlock(&lock);
         }
     }
@@ -656,6 +690,12 @@ void cpu_io_recompile(CPUState *cpu, uintptr_t retaddr)
 void tcg_flush_jmp_cache(CPUState *cpu)
 {
     CPUJumpCache *jc = cpu->tb_jmp_cache;
+
+    /* xrec return ring: host continuations may be gone (no entry matches -1) */
+    if (cpu->xrec_ras) {
+        memset(cpu->xrec_ras, 0xff, 32 * 16);
+        qatomic_set(cpu->xrec_ras_spp, (uintptr_t)cpu->xrec_ras);
+    }
 
     /* During early initialization, the cache may not yet be allocated. */
     if (unlikely(jc == NULL)) {

@@ -95,6 +95,12 @@ struct TranslationBlock {
     /* size of target code for this block (1 <= size <= TARGET_PAGE_SIZE) */
     uint16_t size;
     uint16_t icount;
+    /*
+     * Translated natively (xrec).  Chained jumps between two native TBs go
+     * to tc.ptr + tb_native_warm_off: past the entry code that loads the
+     * guest registers native code keeps in host registers across TBs.
+     */
+    bool native;
 
     struct tb_tc tc;
 

@@ -529,6 +529,17 @@ struct CPUState {
     MemoryRegion *memory;
 
     struct CPUJumpCache *tb_jmp_cache;
+    /* xrec: per mmu_idx page table, 2^20 read then 2^20 write addends */
+    uint64_t *xrec_pt[NB_MMU_MODES];
+    /*
+     * xrec: return-address ring, 32 entries of {guest return pc | TB flags
+     * hash << 32, host continuation}, 512-byte aligned; *xrec_ras_spp (in
+     * env) points at the top entry.  A guest call pushes, a guest blr whose
+     * LR and flags match the top entry pops and host-rets there (so the
+     * host's return predictor works).  Cleared with the jump cache.
+     */
+    uint64_t *xrec_ras;
+    uint64_t *xrec_ras_spp;
     /*
      * Idle sleep in a priority-hint pause (Xenon): the vCPU waits on
      * idle_wake_seq while idle_sleeping; qemu_cpu_kick bumps it and wakes

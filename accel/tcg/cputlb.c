@@ -18,6 +18,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "exec/tb-native.h"
 #include "exec/x360-stats.h"
 #include "qemu/main-loop.h"
 #include "qemu/target-info.h"
@@ -270,11 +271,17 @@ static void tlb_mmu_flush_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast)
     memset(desc->vtable, -1, sizeof(desc->vtable));
 }
 
+const XrecTlbHooks *xrec_tlb_hooks;
+
 static void tlb_flush_one_mmuidx_locked(CPUState *cpu, int mmu_idx,
                                         int64_t now)
 {
     CPUTLBDesc *desc = &cpu->neg.tlb.d[mmu_idx];
     CPUTLBDescFast *fast = cpu_tlb_fast(cpu, mmu_idx);
+
+    if (xrec_tlb_hooks) {
+        xrec_tlb_hooks->flush(cpu, mmu_idx);
+    }
 
     tlb_mmu_resize_locked(desc, fast, now);
     tlb_mmu_flush_locked(desc, fast);
@@ -493,6 +500,9 @@ static bool tlb_flush_page_locked(CPUState *cpu, int midx, vaddr page)
         tlb_n_used_entries_dec(cpu, midx);
     }
     tlb_flush_vtlb_page_locked(cpu, midx, page);
+    if (xrec_tlb_hooks) {
+        xrec_tlb_hooks->flush_page(cpu, midx, page);
+    }
     return false;
 }
 
@@ -680,6 +690,9 @@ static bool tlb_flush_range_locked(CPUState *cpu, int midx,
             tlb_n_used_entries_dec(cpu, midx);
         }
         tlb_flush_vtlb_page_mask_locked(cpu, midx, page, mask);
+        if (xrec_tlb_hooks) {
+            xrec_tlb_hooks->flush_page(cpu, midx, page);
+        }
     }
     return false;
 }
@@ -860,7 +873,9 @@ void tlb_unprotect_code(ram_addr_t ram_addr)
  *
  * Called with tlb_c.lock held.
  */
-static void tlb_reset_dirty_range_locked(CPUTLBEntryFull *full, CPUTLBEntry *ent,
+static void tlb_reset_dirty_range_locked(CPUState *cpu, int mmu_idx,
+                                         CPUTLBEntryFull *full,
+                                         CPUTLBEntry *ent,
                                          uintptr_t start, uintptr_t length)
 {
     const uintptr_t addr = ent->addr_write;
@@ -871,6 +886,10 @@ static void tlb_reset_dirty_range_locked(CPUTLBEntryFull *full, CPUTLBEntry *ent
         uintptr_t host = (addr & TARGET_PAGE_MASK) + ent->addend;
         if ((host - start) < length) {
             qatomic_set(&ent->addr_write, addr | TLB_NOTDIRTY);
+            if (xrec_tlb_hooks) {
+                xrec_tlb_hooks->set_write(cpu, mmu_idx,
+                                          addr & TARGET_PAGE_MASK, 0);
+            }
         }
     }
 }
@@ -901,24 +920,28 @@ void tlb_reset_dirty(CPUState *cpu, uintptr_t start, uintptr_t length)
         unsigned int i;
 
         for (i = 0; i < n; i++) {
-            tlb_reset_dirty_range_locked(&desc->fulltlb[i], &fast->table[i],
-                                         start, length);
+            tlb_reset_dirty_range_locked(cpu, mmu_idx, &desc->fulltlb[i],
+                                         &fast->table[i], start, length);
         }
 
         for (i = 0; i < CPU_VTLB_SIZE; i++) {
-            tlb_reset_dirty_range_locked(&desc->vfulltlb[i], &desc->vtable[i],
-                                         start, length);
+            tlb_reset_dirty_range_locked(cpu, mmu_idx, &desc->vfulltlb[i],
+                                         &desc->vtable[i], start, length);
         }
     }
     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
 }
 
 /* Called with tlb_c.lock held */
-static inline void tlb_set_dirty1_locked(CPUTLBEntry *tlb_entry,
+static inline void tlb_set_dirty1_locked(CPUState *cpu, int mmu_idx,
+                                         CPUTLBEntry *tlb_entry,
                                          vaddr addr)
 {
     if (tlb_entry->addr_write == (addr | TLB_NOTDIRTY)) {
         tlb_entry->addr_write = addr;
+        if (xrec_tlb_hooks) {
+            xrec_tlb_hooks->set_write(cpu, mmu_idx, addr, tlb_entry->addend);
+        }
     }
 }
 
@@ -933,13 +956,15 @@ static void tlb_set_dirty(CPUState *cpu, vaddr addr)
     addr &= TARGET_PAGE_MASK;
     qemu_spin_lock(&cpu->neg.tlb.c.lock);
     for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
-        tlb_set_dirty1_locked(tlb_entry(cpu, mmu_idx, addr), addr);
+        tlb_set_dirty1_locked(cpu, mmu_idx, tlb_entry(cpu, mmu_idx, addr),
+                              addr);
     }
 
     for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
         int k;
         for (k = 0; k < CPU_VTLB_SIZE; k++) {
-            tlb_set_dirty1_locked(&cpu->neg.tlb.d[mmu_idx].vtable[k], addr);
+            tlb_set_dirty1_locked(cpu, mmu_idx,
+                                  &cpu->neg.tlb.d[mmu_idx].vtable[k], addr);
         }
     }
     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
@@ -1101,7 +1126,15 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
         unsigned vidx = desc->vindex++ % CPU_VTLB_SIZE;
         CPUTLBEntry *tv = &desc->vtable[vidx];
 
-        /* Evict the old entry into the victim tlb.  */
+        /*
+         * Evict the old entry into the victim tlb.  xrec write entries
+         * live only while the page is in the TLB (tlb_reset_dirty only
+         * sees TLB entries), so the dropped victim loses its own.
+         */
+        if (xrec_tlb_hooks && tv->addr_write != (uint64_t)-1) {
+            xrec_tlb_hooks->set_write(cpu, mmu_idx,
+                                      tv->addr_write & TARGET_PAGE_MASK, 0);
+        }
         copy_tlb_helper_locked(tv, te);
         desc->vfulltlb[vidx] = desc->fulltlb[index];
         tlb_n_used_entries_dec(cpu, mmu_idx);
@@ -1150,7 +1183,27 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
 
     copy_tlb_helper_locked(te, &tn);
     tlb_n_used_entries_inc(cpu, mmu_idx);
+    if (xrec_tlb_hooks) {
+        /* plain RAM: comparator without flag bits */
+        xrec_tlb_hooks->fill(cpu, mmu_idx, addr_page, tn.addend,
+                             tn.addr_read == addr_page,
+                             tn.addr_write == addr_page);
+    }
     qemu_spin_unlock(&tlb->c.lock);
+}
+
+bool tlb_peek_addend(CPUState *cpu, int mmu_idx, uint64_t addr, bool write,
+                     uintptr_t *addend)
+{
+    vaddr page = addr & TARGET_PAGE_MASK;
+    CPUTLBEntry *te = tlb_entry(cpu, mmu_idx, page);
+    uint64_t cmp = write ? te->addr_write : te->addr_read;
+
+    if (cmp != page) {
+        return false;
+    }
+    *addend = te->addend;
+    return true;
 }
 
 void tlb_set_page_with_attrs(CPUState *cpu, vaddr addr,
