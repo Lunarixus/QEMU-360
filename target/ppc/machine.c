@@ -734,7 +734,7 @@ static const VMStateDescription vmstate_bhrb = {
 
 #if defined(TARGET_PPC64)
 /*
- * Xbox 360 Xenon: software TLB, timebase offsets (the
+ * Xbox 360 Xenon: software TLB, VMX128 VR32-127, timebase offsets (the
  * spapr machine saves those for pseries; nothing does for other boards)
  * and the hypervisor decrementer.  The TLB hash index is rebuilt; the
  * "used at EA" tracking restarts empty with the QEMU TLB.
@@ -802,6 +802,8 @@ static const VMStateDescription vmstate_xenon = {
                               sizeof(((CPUPPCState *)0)->xenon_tlb)),
         VMSTATE_UINT32(env.xenon_tlb_rr, PowerPCCPU),
         VMSTATE_UINT64(env.xenon_last_miss_vpn, PowerPCCPU),
+        VMSTATE_BUFFER_UNSAFE(env.vmx128, PowerPCCPU, 0,
+                              sizeof(((CPUPPCState *)0)->vmx128)),
         VMSTATE_INT64(env.xenon_mig_tb_offset, PowerPCCPU),
         VMSTATE_INT64(env.xenon_mig_atb_offset, PowerPCCPU),
         VMSTATE_UINT64(env.xenon_mig_hdec, PowerPCCPU),

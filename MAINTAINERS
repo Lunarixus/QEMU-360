@@ -1778,6 +1778,13 @@ F: hw/pci-host/articia.c
 F: include/hw/pci-host/articia.h
 F: tests/functional/ppc/test_amiga.py
 
+xbox360
+M: Lunarixus <Nathan@lunarixus.dev>
+L: qemu-ppc@nongnu.org
+S: Maintained
+F: target/ppc/xenon_vmx128.*
+F: target/ppc/translate/xenon-vmx128-impl.c.inc
+
 Virtual Open Firmware (VOF)
 M: Alexey Kardashevskiy <aik@ozlabs.ru>
 L: qemu-ppc@nongnu.org

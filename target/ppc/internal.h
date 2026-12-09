@@ -343,6 +343,9 @@ size_t ppc_get_note_size(const CPUState *cs, int class, int machine,
                          int nr_cpus);
 #endif
 
+/* Xenon VMX128: decoded op index, or -1 if not a VMX128 insn */
+int xenon_vmx128_op(uint32_t insn);
+
 /* Xenon fast FP paths (X360_FASTFP=0 turns them off) */
 extern int ppc_xfp_state;
 void ppc_xfp_init(void);

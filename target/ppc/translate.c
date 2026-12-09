@@ -4420,6 +4420,9 @@ static inline bool xenon_ab(DisasContext *ctx)
 
 #include "translate/vmx-impl.c.inc"
 
+#include "xenon_vmx128.h"
+#include "translate/xenon-vmx128-impl.c.inc"
+
 #include "translate/vsx-impl.c.inc"
 
 #include "translate/dfp-impl.c.inc"
@@ -5117,7 +5120,19 @@ static void ppc_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
     insn = translator_ldl_end(env, dcbase, pc, mo_endian);
     ctx->base.pc_next = pc += 4;
 
-    if (!is_prefix_insn(ctx, insn)) {
+    int xop = ctx->xenon ? xenon_vmx128_op(insn) : -1;
+
+    if (xop >= 0) {
+        /* Xbox 360 VMX128 (and Cell lvlx/lvrx/stvlx/stvrx) */
+        ctx->opcode = insn;
+        if (unlikely(!ctx->altivec_enabled)) {
+            gen_exception(ctx, POWERPC_EXCP_VPU);
+        } else if (!gen_xenon_vmx128(ctx, insn, xop)) {
+            gen_helper_xenon_vmx128d(tcg_env, tcg_constant_i32(insn),
+                                     tcg_constant_i32(xop));
+        }
+        ok = true;
+    } else if (!is_prefix_insn(ctx, insn)) {
         ctx->opcode = insn;
         ok = (decode_insn32(ctx, insn) ||
               decode_legacy(cpu, ctx, insn));

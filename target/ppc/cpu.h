@@ -1412,6 +1412,7 @@ struct CPUArchState {
     uint32_t spe_fscr;
     /* SPE and Altivec share status as they'll never be used simultaneously */
     float_status vec_status;
+    ppc_avr_t vmx128[96] QEMU_ALIGNED(16);  /* Xenon VR32-127 */
     float_status fp_status; /* Floating point execution context */
     target_ulong fpscr;     /* Floating point status and control register */
 

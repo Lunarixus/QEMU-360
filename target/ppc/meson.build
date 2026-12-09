@@ -13,6 +13,7 @@ ppc_ss.add(when: 'CONFIG_TCG', if_true: files(
   'fpu_helper.c',
   'int_helper.c',
   'mem_helper.c',
+  'xenon_vmx128.c',
   'misc_helper.c',
   'tcg-excp_helper.c',
   'timebase_helper.c',
