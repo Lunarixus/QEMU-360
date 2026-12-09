@@ -1791,6 +1791,7 @@ F: hw/ppc/xbox360_sata.*
 F: hw/ppc/xbox360_enet.*
 F: hw/ppc/xbox360_xma.*
 F: hw/ppc/xenos_*
+F: hw/ppc/xbox360.c
 
 Virtual Open Firmware (VOF)
 M: Alexey Kardashevskiy <aik@ozlabs.ru>

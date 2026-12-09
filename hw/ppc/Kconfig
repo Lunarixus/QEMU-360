@@ -27,6 +27,9 @@ config XBOX360
     bool
     default y
     depends on PPC64
+    select UNIMP
+    select USB_OHCI_SYSBUS
+    select USB_EHCI_SYSBUS
 
 config POWERNV
     bool
