@@ -2979,6 +2979,23 @@ static int subpage_register(subpage_t *mmio, uint32_t start, uint32_t end,
     return 0;
 }
 
+/*
+ * Whether an access at offset of mr may skip the BQL: for a subpage (a page
+ * shared by several small regions), that of the region at that offset.
+ * Called from an RCU critical section.
+ */
+bool memory_region_lockless_at(MemoryRegion *mr, hwaddr offset)
+{
+    if (!mr->subpage) {
+        return mr->lockless_io;
+    }
+    subpage_t *sp = container_of(mr, subpage_t, iomem);
+    AddressSpaceDispatch *d = flatview_to_dispatch(sp->fv);
+    uint16_t section = sp->sub_section[SUBPAGE_IDX(offset)];
+
+    return d->map.sections[section].mr->lockless_io;
+}
+
 static subpage_t *subpage_init(FlatView *fv, hwaddr base)
 {
     subpage_t *mmio;

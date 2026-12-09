@@ -44,6 +44,7 @@
 #include "qemu/atomic128.h"
 #include "tb-internal.h"
 #include "trace.h"
+#include "exec/icount.h"
 #include "tb-hash.h"
 #include "tlb-bounds.h"
 #include "internal-common.h"
@@ -1231,6 +1232,15 @@ static inline void cpu_unaligned_access(CPUState *cpu, vaddr addr,
                                           mmu_idx, retaddr);
 }
 
+static bool io_recompile_always(void)
+{
+    static int v = -1;
+    if (unlikely(v < 0)) {
+        v = getenv("X360_IO_RECOMPILE") != NULL;
+    }
+    return v;
+}
+
 static MemoryRegionSection *
 io_prepare(hwaddr *out_offset, CPUState *cpu, CPUTLBEntryFull *full,
            vaddr addr, uintptr_t retaddr)
@@ -1241,7 +1251,18 @@ io_prepare(hwaddr *out_offset, CPUState *cpu, CPUTLBEntryFull *full,
     section = full->section;
     mr_offset = full->xlat_offset + addr;
     cpu->mem_io_pc = retaddr;
-    if (!cpu->neg.can_do_io) {
+    /*
+     * MMIO in the middle of a TB normally retranslates it so the access is
+     * the last insn (exact icount, precise state for devices that change
+     * the machine).  Lockless regions are written to be accessed from any
+     * point without the BQL, and what they raise is taken at the next TB
+     * boundary; without icount they skip that.  X360_IO_RECOMPILE=1
+     * restores the recompile.
+     */
+    if (!cpu->neg.can_do_io &&
+        (icount_enabled() ||
+         !memory_region_lockless_at(section->mr, mr_offset) ||
+         io_recompile_always())) {
         cpu_io_recompile(cpu, retaddr);
     }
 
@@ -1877,6 +1898,20 @@ static void *atomic_mmu_lookup(CPUState *cpu, vaddr addr, MemOpIdx oi,
  * We don't bother with this widened value for SOFTMMU_CODE_ACCESS.
  */
 
+/*
+ * Whether a TCG access to @mr may run without the BQL.  Lockless regions
+ * handle their own locking.
+ */
+static inline bool mmio_needs_bql(MemoryRegion *mr, hwaddr offset)
+{
+    if (unlikely(tcg_lockless_mmio < 0)) {
+        const char *e = getenv("X360_MMIO_LF");
+        tcg_lockless_mmio = !e || atoi(e) != 0;
+    }
+    return !memory_region_lockless_at(mr, offset) || icount_enabled() ||
+           !qatomic_read(&tcg_lockless_mmio);
+}
+
 /**
  * do_ld_mmio_beN:
  * @cpu: generic cpu state
@@ -1938,6 +1973,10 @@ static uint64_t do_ld_mmio_beN(CPUState *cpu, CPUTLBEntryFull *full,
     section = io_prepare(&mr_offset, cpu, full, addr, ra);
     mr = section->mr;
 
+    if (!mmio_needs_bql(mr, mr_offset)) {
+        return int_ld_mmio_beN(cpu, full, ret_be, addr, size, mmu_idx,
+                               type, ra, mr, mr_offset);
+    }
     BQL_LOCK_GUARD();
     return int_ld_mmio_beN(cpu, full, ret_be, addr, size, mmu_idx,
                            type, ra, mr, mr_offset);
@@ -2452,6 +2491,10 @@ static uint64_t do_st_mmio_leN(CPUState *cpu, CPUTLBEntryFull *full,
     section = io_prepare(&mr_offset, cpu, full, addr, ra);
     mr = section->mr;
 
+    if (!mmio_needs_bql(mr, mr_offset)) {
+        return int_st_mmio_leN(cpu, full, val_le, addr, size, mmu_idx,
+                               ra, mr, mr_offset);
+    }
     BQL_LOCK_GUARD();
     return int_st_mmio_leN(cpu, full, val_le, addr, size, mmu_idx,
                            ra, mr, mr_offset);

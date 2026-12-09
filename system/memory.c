@@ -2404,6 +2404,8 @@ void memory_region_clear_flush_coalesced(MemoryRegion *mr)
     }
 }
 
+int tcg_lockless_mmio = -1;
+
 void memory_region_enable_lockless_io(MemoryRegion *mr)
 {
     mr->lockless_io = true;

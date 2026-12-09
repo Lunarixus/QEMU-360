@@ -2038,6 +2038,15 @@ void memory_region_clear_flush_coalesced(MemoryRegion *mr);
  */
 void memory_region_enable_lockless_io(MemoryRegion *mr);
 
+/* lockless_io of the region at offset of mr (resolving subpages) */
+bool memory_region_lockless_at(MemoryRegion *mr, hwaddr offset);
+
+/*
+ * TCG loads/stores to a lockless_io region skip the BQL (unless icount is
+ * on).  1 by default; X360_MMIO_LF=0 or X360_CTL mmio_lf=0 turn it off.
+ */
+extern int tcg_lockless_mmio;
+
 /**
  * memory_region_add_eventfd: Request an eventfd to be triggered when a word
  *                            is written to a location.
