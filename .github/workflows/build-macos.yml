@@ -1,0 +1,120 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Build qemu-system-ppc64 for macOS on Apple silicon and, optionally,
+# publish it as a GitHub release.  Run it by hand from the Actions tab
+# ("Run workflow"), giving the version to release, e.g. v0.1.0.
+
+name: Build macOS arm64
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release (tag name, e.g. v0.1.0)"
+        required: true
+        type: string
+      release:
+        description: "Publish a GitHub release (off: build only)"
+        required: true
+        default: true
+        type: boolean
+      prerelease:
+        description: "Mark the release as a pre-release"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-macos-${{ inputs.version }}
+  cancel-in-progress: false
+
+env:
+  VERSION: ${{ inputs.version }}
+  PKG: QEMU-360-${{ inputs.version }}-macos-arm64
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - name: Check the version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          case "$VERSION" in
+          v[0-9]*) ;;
+          *) echo "::error::version must look like v1.2.3, got '$VERSION'"
+             exit 1 ;;
+          esac
+          if [ "${{ inputs.release }}" = true ] &&
+             gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" \
+                 >/dev/null 2>&1; then
+              echo "::error::release $VERSION already exists"
+              exit 1
+          fi
+
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          brew update
+          brew install ninja pkgconf glib pixman libslirp ffmpeg
+
+      - name: Configure
+        run: |
+          mkdir build
+          cd build
+          ../configure --target-list=ppc64-softmmu \
+              --without-default-features --enable-tcg --enable-tools \
+              --enable-cocoa --enable-coreaudio --audio-drv-list=coreaudio \
+              --enable-pixman --enable-slirp \
+              --disable-docs --disable-werror
+
+      - name: Build
+        run: ninja -C build qemu-system-ppc64 qemu-img
+
+      - name: Smoke test
+        run: |
+          build/qemu-system-ppc64 -machine help | grep -w xbox360
+          build/qemu-system-ppc64 -cpu help | grep -w xenon
+
+      - name: Package
+        run: |
+          sh .github/scripts/bundle-macos.sh build "$PKG" \
+              qemu-system-ppc64 qemu-img
+          "$PKG/bin/qemu-system-ppc64" -machine help | grep -w xbox360
+          cp COPYING "$PKG/"
+          cp docs/system/ppc/xbox360.rst "$PKG/README.rst"
+          ditto -c -k --keepParent "$PKG" "$PKG.zip"
+          shasum -a 256 "$PKG.zip" > "$PKG.zip.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PKG }}
+          path: |
+            ${{ env.PKG }}.zip
+            ${{ env.PKG }}.zip.sha256
+
+      - name: Publish the release
+        if: ${{ inputs.release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > notes.md <<NOTES
+          qemu-system-ppc64 with the Xbox 360 machine, built for macOS on
+          Apple silicon from ${GITHUB_SHA}.
+
+          Unzip it and run \`bin/qemu-system-ppc64 -M xbox360,...\`;
+          README.rst describes the machine and its options.  The binaries
+          are not notarised: if macOS refuses to open them, run
+          \`xattr -dr com.apple.quarantine ${PKG}\` once.
+          NOTES
+          flags=""
+          [ "${{ inputs.prerelease }}" = true ] && flags="--prerelease"
+          gh release create "$VERSION" "$PKG.zip" "$PKG.zip.sha256" \
+              --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "QEMU-360 $VERSION" --notes-file notes.md \
+              --generate-notes $flags
