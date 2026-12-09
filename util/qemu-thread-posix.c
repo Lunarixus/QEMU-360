@@ -11,6 +11,9 @@
  *
  */
 #include "qemu/osdep.h"
+#ifdef CONFIG_DARWIN
+#include <pthread/qos.h>
+#endif
 #include "qemu/thread.h"
 #include "qemu/atomic.h"
 #include "qemu/notify.h"
@@ -419,6 +422,31 @@ static void *qemu_thread_start(void *args)
     return r;
 }
 
+#ifdef CONFIG_DARWIN
+/*
+ * macOS schedules threads by QoS class.  A QEMU started from a background
+ * process (a launcher, a script) or napped by the OS would run its vCPU and
+ * device threads at low QoS, on efficiency cores.  Run every QEMU thread as
+ * user-interactive; QEMU_QOS=0 keeps the default.
+ */
+static bool qemu_apple_qos(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("QEMU_QOS");
+        v = !e || atoi(e);
+    }
+    return v;
+}
+
+static void __attribute__((constructor)) qemu_apple_qos_main(void)
+{
+    if (qemu_apple_qos()) {
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    }
+}
+#endif
+
 void qemu_thread_create(QemuThread *thread, const char *name,
                        void *(*start_routine)(void*),
                        void *arg, int mode)
@@ -429,6 +457,11 @@ void qemu_thread_create(QemuThread *thread, const char *name,
     QemuThreadArgs *qemu_thread_args;
 
     err = pthread_attr_init(&attr);
+#ifdef CONFIG_DARWIN
+    if (!err && qemu_apple_qos()) {
+        pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0);
+    }
+#endif
     if (err) {
         error_exit(err, __func__);
     }
