@@ -91,6 +91,10 @@ ppc_ss.add(when: 'CONFIG_VIRTEX', if_true: files('virtex_ml507.c'))
 ppc_ss.add(when: 'CONFIG_AMIGAONE', if_true: files('amigaone.c'))
 # Pegasos
 ppc_ss.add(when: 'CONFIG_PEGASOS', if_true: files('pegasos.c'))
+# Xbox 360
+ppc_ss.add(when: 'CONFIG_XBOX360', if_true: files(
+  'xbox360_sata.c',
+))
 
 ppc_ss.add(when: 'CONFIG_VOF', if_true: files('vof.c'))
 ppc_ss.add(when: ['CONFIG_VOF', 'CONFIG_PSERIES'], if_true: files('spapr_vof.c'))

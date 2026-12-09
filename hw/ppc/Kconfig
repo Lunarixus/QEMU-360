@@ -23,6 +23,11 @@ config SPAPR_RNG
     default y
     depends on PSERIES
 
+config XBOX360
+    bool
+    default y
+    depends on PPC64
+
 config POWERNV
     bool
     default y
