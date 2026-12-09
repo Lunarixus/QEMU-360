@@ -95,7 +95,15 @@ ppc_ss.add(when: 'CONFIG_PEGASOS', if_true: files('pegasos.c'))
 ppc_ss.add(when: 'CONFIG_XBOX360', if_true: files(
   'xbox360_sata.c',
   'xbox360_enet.c',
+  'xbox360_xma.c',
 ))
+# XMA audio decoding (optional): FFmpeg's xma2 decoder
+x360_avcodec = dependency('libavcodec', required: false)
+x360_avutil = dependency('libavutil', required: false)
+if x360_avcodec.found() and x360_avutil.found()
+  ppc_ss.add(when: 'CONFIG_XBOX360', if_true: [x360_avcodec, x360_avutil,
+      declare_dependency(compile_args: '-DCONFIG_X360_XMA')])
+endif
 
 ppc_ss.add(when: 'CONFIG_VOF', if_true: files('vof.c'))
 ppc_ss.add(when: ['CONFIG_VOF', 'CONFIG_PSERIES'], if_true: files('spapr_vof.c'))

@@ -1789,6 +1789,7 @@ F: hw/usb/dev-x360pad.c
 F: hw/usb/x360pad*
 F: hw/ppc/xbox360_sata.*
 F: hw/ppc/xbox360_enet.*
+F: hw/ppc/xbox360_xma.*
 
 Virtual Open Firmware (VOF)
 M: Alexey Kardashevskiy <aik@ozlabs.ru>
