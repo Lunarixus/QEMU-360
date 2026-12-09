@@ -261,7 +261,13 @@ static inline void ehci_update_irq(EHCIState *s)
 /* flag interrupt condition */
 static inline void ehci_raise_irq(EHCIState *s, int intr)
 {
-    if (intr & (USBSTS_PCD | USBSTS_FLR | USBSTS_HSE)) {
+    /*
+     * The interrupt threshold (USBCMD ITC) only paces transfer-completion
+     * interrupts (USBINT/USBERRINT).  Interrupt on Async Advance answers
+     * the doorbell and is reported at once: deferring it behind the
+     * threshold could hold it until the next frame-list rollover.
+     */
+    if (intr & (USBSTS_PCD | USBSTS_FLR | USBSTS_HSE | USBSTS_IAA)) {
         s->usbsts |= intr;
         ehci_update_irq(s);
     } else {
