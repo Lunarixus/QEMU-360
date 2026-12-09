@@ -30,6 +30,9 @@ typedef struct XenosShaderInfo {
 char *xenos_msl_translate(const uint32_t *code, unsigned ndwords, bool pixel,
                           XenosShaderInfo *info);
 
+/* changes whenever the translation of some shader changes (shader caches) */
+#define XENOS_TRANSLATE_VERSION 2
+
 /*
  * Memory export (eA/eM# writes): em has bit n set when the shader writes
  * eM<n>; stream[] are the float constants (relative to the shader's

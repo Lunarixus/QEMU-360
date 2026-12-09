@@ -22,6 +22,8 @@ typedef struct Tx {
     unsigned nslots;            /* 96-bit instruction slots */
     bool pixel;
     bool mx;                    /* writes eM#: memory export */
+    unsigned max_reg;           /* highest temporary referenced */
+    bool rel;                   /* a temporary is addressed relatively */
     XenosShaderInfo *info;
 } Tx;
 
@@ -45,6 +47,18 @@ static const char comp[] = "xyzw";
 
 /* ------------------------------------------------------------------ */
 /* operands                                                            */
+
+/* temporary register reg (relative to aL if rel), recording its use */
+static void reg_ref(Tx *t, GString *o, unsigned reg, bool rel)
+{
+    if (rel) {
+        t->rel = true;
+        g_string_append_printf(o, "r[(%u + aL) & 127]", reg & 0x3f);
+    } else {
+        t->max_reg = MAX(t->max_reg, reg & 0x3f);
+        g_string_append_printf(o, "r[%u]", reg & 0x3f);
+    }
+}
 
 /* ALU source n (1..3) as a float4 expression */
 static void alu_src(Tx *t, GString *o, const uint32_t *w, int n)
@@ -74,11 +88,7 @@ static void alu_src(Tx *t, GString *o, const uint32_t *w, int n)
     }
     GString *b = g_string_new(NULL);
     if (sel) {
-        if (reg & 0x40) {
-            g_string_printf(b, "r[(%u + aL) & 127]", reg & 0x3f);
-        } else {
-            g_string_printf(b, "r[%u]", reg & 0x3f);
-        }
+        reg_ref(t, b, reg, reg & 0x40);
         if (reg & 0x80) {
             g_string_prepend(b, "fabs(");
             g_string_append(b, ")");
@@ -104,15 +114,6 @@ static void alu_src(Tx *t, GString *o, const uint32_t *w, int n)
         g_string_append_c(o, comp[(((swz >> (i * 2)) & 3) + i) & 3]);
     }
     g_string_free(b, true);
-}
-
-static void dest_ref(GString *o, unsigned reg, bool rel)
-{
-    if (rel) {
-        g_string_append_printf(o, "r[(%u + aL) & 127]", reg & 0x3f);
-    } else {
-        g_string_append_printf(o, "r[%u]", reg & 0x3f);
-    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -336,18 +337,15 @@ static void emit_alu(Tx *t, const uint32_t *w)
                 t->pixel ? "true" : "false", reg3, addressed ? " + " : "",
                 addressed ? (a0rel ? "a0" : "aL") : "", comp[ca],
                 abs_c ? ")" : "");
-            OUT("float sb = %sr[%u].%c;\n", neg3 ? "-" : "", treg & 0x7f,
+            t->max_reg = MAX(t->max_reg, treg & 0x3f);
+            OUT("float sb = %sr[%u].%c;\n", neg3 ? "-" : "", treg & 0x3f,
                 comp[cb]);
         } else if (!zero_ops) {
             g_string_truncate(e, 0);
             /* the src3 operand without its own negate/swizzle handling */
             GString *b = g_string_new(NULL);
             if (sel3) {
-                if (reg3 & 0x40) {
-                    g_string_printf(b, "r[(%u + aL) & 127]", reg3 & 0x3f);
-                } else {
-                    g_string_printf(b, "r[%u]", reg3 & 0x3f);
-                }
+                reg_ref(t, b, reg3, reg3 & 0x40);
                 if (reg3 & 0x80) {
                     g_string_prepend(b, "fabs(");
                     g_string_append(b, ")");
@@ -530,7 +528,7 @@ static void emit_alu(Tx *t, const uint32_t *w)
     } else {
         if (vres_mask) {
             g_string_truncate(e, 0);
-            dest_ref(e, vdst, vrel);
+            reg_ref(t, e, vdst, vrel);
             for (int i = 0; i < 4; i++) {
                 if (vres_mask & (1u << i)) {
                     OUT("%s.%c = vr.%c;\n", e->str, comp[i], comp[i]);
@@ -539,7 +537,7 @@ static void emit_alu(Tx *t, const uint32_t *w)
         }
         if (sres_mask) {
             g_string_truncate(e, 0);
-            dest_ref(e, sdst, srel);
+            reg_ref(t, e, sdst, srel);
             for (int i = 0; i < 4; i++) {
                 if (sres_mask & (1u << i)) {
                     OUT("%s.%c = sr;\n", e->str, comp[i]);
@@ -562,7 +560,7 @@ static void emit_fetch_dest(Tx *t, unsigned dst, bool rel, unsigned dswz,
                             const char *val)
 {
     GString *d = g_string_new(NULL);
-    dest_ref(d, dst, rel);
+    reg_ref(t, d, dst, rel);
     for (int i = 0; i < 4; i++) {
         unsigned s = (dswz >> (i * 3)) & 7;
         if (s < 4) {
@@ -584,7 +582,7 @@ static void emit_fetch(Tx *t, const uint32_t *w)
     bool predicated = (w[1] >> 31) & 1, pcond = (w[2] >> 31) & 1;
     GString *sr = g_string_new(NULL);
 
-    dest_ref(sr, src, src_rel);
+    reg_ref(t, sr, src, src_rel);
     OUT("{\n");
     if (predicated) {
         OUT("if (p == %s) {\n", pcond ? "true" : "false");
@@ -673,60 +671,6 @@ static void emit_exec_body(Tx *t, uint32_t d0)
             emit_fetch(t, w);
         } else {
             emit_alu(t, w);
-        }
-    }
-}
-
-/* highest temporary used, and whether any register is relatively addressed */
-static void scan_regs(Tx *t, unsigned ncf, unsigned *max_reg, bool *rel)
-{
-    *max_reg = 0;
-    *rel = false;
-    for (unsigned c = 0; c < ncf; c++) {
-        uint32_t d0, d1;
-        cf_decode(t->code, c, &d0, &d1);
-        unsigned opc = (d1 >> 12) & 0xf;
-        if (!((opc >= 1 && opc <= 6) || opc == 13 || opc == 14)) {
-            continue;
-        }
-        unsigned addr = d0 & 0xfff, count = (d0 >> 12) & 7,
-                 seq = (d0 >> 16) & 0xfff;
-        for (unsigned i = 0; i < count && addr + i < t->nslots; i++) {
-            const uint32_t *w = &t->code[(addr + i) * 3];
-            if ((seq >> (i * 2)) & 1) {
-                unsigned src = (w[0] >> 5) & 0x3f, dst = (w[0] >> 12) & 0x3f;
-                *max_reg = MAX(*max_reg, MAX(src, dst));
-                *rel |= ((w[0] >> 11) & 1) || ((w[0] >> 18) & 1);
-            } else {
-                bool exp = (w[0] >> 15) & 1;
-                if (!exp) {
-                    /*
-                     * on exports these bits mean something else (the
-                     * export register / the constant-0 write mask)
-                     */
-                    *max_reg = MAX(*max_reg, w[0] & 0x3f);
-                    *rel |= (w[0] >> 6) & 1;
-                    *max_reg = MAX(*max_reg, (w[0] >> 8) & 0x3f);
-                    *rel |= (w[0] >> 14) & 1;
-                }
-                unsigned regs[3] = {(w[2] >> 16) & 0xff, (w[2] >> 8) & 0xff,
-                                    w[2] & 0xff};
-                bool sels[3] = {(w[2] >> 31) & 1, (w[2] >> 30) & 1,
-                                (w[2] >> 29) & 1};
-                for (int k = 0; k < 3; k++) {
-                    if (sels[k]) {
-                        *max_reg = MAX(*max_reg, regs[k] & 0x3f);
-                        *rel |= (regs[k] & 0x40) != 0;
-                    }
-                }
-                /* scalar-constant ops read a temp encoded in the swizzle */
-                unsigned sop = (w[0] >> 26) & 0x3f;
-                if (sop >= 42 && sop <= 47) {
-                    unsigned treg =
-                        (sop & 1) | (((w[2] >> 29) & 1) << 1) | (w[1] & 0x3c);
-                    *max_reg = MAX(*max_reg, treg);
-                }
-            }
         }
     }
 }
@@ -891,6 +835,55 @@ static void emit_alloc(Tx *t, uint32_t d1)
     }
 }
 
+/*
+ * The start of guest_main(), emitted after its body so that the register
+ * file is sized by the temporaries the body actually uses.
+ */
+static char *finish(Tx *t)
+{
+    GString *body = t->s;
+    unsigned nr = t->rel ? 128 : MAX(t->max_reg + 1, t->pixel ? 16u : 1u);
+
+    t->s = g_string_new(NULL);
+    if (t->pixel) {
+        OUT("static void guest_main(thread XeIO &io, XE_RAM ram,\n"
+            "                       device const uint *st,\n"
+            "                       array<texture2d<float>, 16> tex,\n"
+            "                       array<sampler, 16> smp)\n{\n"
+            "(void)tex; (void)smp;\n");
+    } else {
+        OUT("static void guest_main(thread XeIO &io, XE_RAM ram,\n"
+            "                       device const uint *st)\n{\n");
+    }
+    if (t->mx) {
+        OUT("XeMx mx;\nmx.ea = float4(0.0f); mx.w = 0u;\n"
+            "for (int i = 0; i < 5; i++) { mx.em[i] = float4(0.0f); }\n");
+    }
+    OUT("float4 r[%u];\n", nr);
+    OUT("for (int i = 0; i < %u; i++) { r[i] = float4(0.0f); }\n", nr);
+    OUT("float ps = 0.0f; bool p = false; int a0 = 0; int aL = 0;\n");
+    OUT("int vfa = 0; uint vfs = 0u;\n");
+    OUT("(void)ps; (void)p; (void)a0; (void)aL; (void)vfa; (void)vfs; "
+        "(void)ram;\n");
+    if (t->pixel) {
+        OUT("{ uint ni = min(((reg(st, 0x2180u) >> 20) & 0xfu) + 1u, 16u);\n");
+        OUT("for (uint i = 0u; i < %uu; i++) { if (i < ni) { r[i] = io.in[i]; "
+            "} } }\n",
+            MIN(nr, 16u));
+        /* constant indices only: a dynamic index would spill r[] */
+        OUT("if ((reg(st, 0x2180u) >> 18) & 1u) {\n"
+            "  uint pg = (reg(st, 0x2181u) >> 8) & 0x7fu;\n"
+            "  for (uint i = 0u; i < %uu; i++) { if (i == pg) { r[i] = float4(io.ppos, 0.0f, 0.0f); } }\n}\n",
+            nr);
+    } else {
+        OUT("r[0].x = float(io.vindex);\n");
+    }
+
+    g_string_append_len(t->s, body->str, body->len);
+    g_string_free(body, true);
+    return g_string_free(t->s, false);
+}
+
 char *xenos_msl_translate(const uint32_t *code, unsigned ndwords, bool pixel,
                           XenosShaderInfo *info)
 {
@@ -906,46 +899,8 @@ char *xenos_msl_translate(const uint32_t *code, unsigned ndwords, bool pixel,
     bool complex;
     unsigned ncf = cf_count(code, tx.nslots, &complex);
 
-    unsigned max_reg;
-    bool rel;
-    scan_regs(t, ncf, &max_reg, &rel);
     scan_textures(t, ncf);
     tx.mx = scan_memexport(code, tx.nslots, ncf, NULL) != 0;
-    unsigned nr = rel ? 128 : MAX(max_reg + 1, pixel ? 16u : 1u);
-
-    if (pixel) {
-        OUT("static void guest_main(thread XeIO &io, XE_RAM ram,\n"
-            "                       device const uint *st,\n"
-            "                       array<texture2d<float>, 16> tex,\n"
-            "                       array<sampler, 16> smp)\n{\n"
-            "(void)tex; (void)smp;\n");
-    } else {
-        OUT("static void guest_main(thread XeIO &io, XE_RAM ram,\n"
-            "                       device const uint *st)\n{\n");
-    }
-    if (tx.mx) {
-        OUT("XeMx mx;\nmx.ea = float4(0.0f); mx.w = 0u;\n"
-            "for (int i = 0; i < 5; i++) { mx.em[i] = float4(0.0f); }\n");
-    }
-    OUT("float4 r[%u];\n", nr);
-    OUT("for (int i = 0; i < %u; i++) { r[i] = float4(0.0f); }\n", nr);
-    OUT("float ps = 0.0f; bool p = false; int a0 = 0; int aL = 0;\n");
-    OUT("int vfa = 0; uint vfs = 0u;\n");
-    OUT("(void)ps; (void)p; (void)a0; (void)aL; (void)vfa; (void)vfs; "
-        "(void)ram;\n");
-    if (pixel) {
-        OUT("{ uint ni = min(((reg(st, 0x2180u) >> 20) & 0xfu) + 1u, 16u);\n");
-        OUT("for (uint i = 0u; i < %uu; i++) { if (i < ni) { r[i] = io.in[i]; "
-            "} } }\n",
-            MIN(nr, 16u));
-        /* constant indices only: a dynamic index would spill r[] */
-        OUT("if ((reg(st, 0x2180u) >> 18) & 1u) {\n"
-            "  uint pg = (reg(st, 0x2181u) >> 8) & 0x7fu;\n"
-            "  for (uint i = 0u; i < %uu; i++) { if (i == pg) { r[i] = float4(io.ppos, 0.0f, 0.0f); } }\n}\n",
-            nr);
-    } else {
-        OUT("r[0].x = float(io.vindex);\n");
-    }
 
     if (!complex) {
         for (unsigned c = 0; c < ncf; c++) {
@@ -988,7 +943,7 @@ char *xenos_msl_translate(const uint32_t *code, unsigned ndwords, bool pixel,
         }
         emit_mx_flush(t);
         OUT("}\n");
-        return g_string_free(tx.s, false);
+        return finish(t);
     }
 
     /* general control flow: switch over CF indices */
@@ -1097,5 +1052,5 @@ char *xenos_msl_translate(const uint32_t *code, unsigned ndwords, bool pixel,
     OUT("}\n}\n");
     emit_mx_flush(t);
     OUT("}\n");
-    return g_string_free(tx.s, false);
+    return finish(t);
 }

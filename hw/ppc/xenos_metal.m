@@ -401,7 +401,8 @@ static void archive_open(void)
                                       "x360-qemu", NULL);
         char *name = g_strdup_printf("pipelines-%016" PRIx64,
                                      hash_code((const uint32_t *)common_msl,
-                                               sizeof(common_msl) / 4, 0x41524348));
+                                               sizeof(common_msl) / 4,
+                                               0x41524348 + XENOS_TRANSLATE_VERSION));
         g_mkdir_with_parents(base, 0755);
         GDir *d = g_dir_open(base, 0, NULL);  /* drop other shader versions */
         const char *f;
