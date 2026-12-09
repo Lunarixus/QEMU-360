@@ -1890,6 +1890,20 @@ static void cocoa_clipboard_request(QemuClipboardInfo *info,
 static int cocoa_main(void)
 {
     COCOA_DEBUG("Main thread: entering OSX run loop\n");
+    /*
+     * An emulator must not be App Napped: in the background macOS coalesces
+     * the timers of a napping app and runs it at low priority, which makes
+     * every short guest sleep (vCPU pause hints, timers) many times longer.
+     * QEMU_ALLOW_APP_NAP=1 keeps the default.
+     */
+    if (!getenv("QEMU_ALLOW_APP_NAP")) {
+        static id activity;
+        activity = [[NSProcessInfo processInfo]
+            beginActivityWithOptions:(NSActivityUserInitiated |
+                                      NSActivityLatencyCritical)
+            reason:@"Emulating a machine"];
+        [activity retain];
+    }
     [NSApp run];
     COCOA_DEBUG("Main thread: left OSX run loop, which should never happen\n");
 
