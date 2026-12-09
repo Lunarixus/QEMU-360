@@ -1785,6 +1785,8 @@ S: Maintained
 F: target/ppc/xenon_vmx128.*
 F: target/ppc/translate/xenon-vmx128-impl.c.inc
 F: target/ppc/xrec*
+F: hw/usb/dev-x360pad.c
+F: hw/usb/x360pad*
 
 Virtual Open Firmware (VOF)
 M: Alexey Kardashevskiy <aik@ozlabs.ru>

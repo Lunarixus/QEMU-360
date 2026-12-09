@@ -93,3 +93,14 @@ endif
 system_ss.add(when: ['CONFIG_USB', 'CONFIG_XEN_BUS', libusb], if_true: files('xen-usb.c'))
 
 modules += { 'hw-usb': hw_usb_modules }
+
+# Xbox 360 wired controller (input from the macOS GameController framework)
+system_ss.add(when: 'CONFIG_USB', if_true: files('dev-x360pad.c'))
+if host_os == 'darwin'
+  gcframework = dependency('appleframeworks',
+                           modules: ['GameController', 'Foundation'])
+  system_ss.add(when: 'CONFIG_USB',
+                if_true: [files('x360pad-host-mac.m'), gcframework])
+else
+  system_ss.add(when: 'CONFIG_USB', if_true: files('x360pad-host-stub.c'))
+endif
