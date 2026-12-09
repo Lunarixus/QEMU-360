@@ -24,3 +24,4 @@ help``.
    ppc/ppce500
    ppc/prep
    ppc/pseries
+   ppc/xbox360
