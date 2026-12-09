@@ -233,6 +233,12 @@ static void usb_msd_send_status(MSDState *s, USBPacket *p)
     trace_usb_msd_send_status(s->csw.status, le32_to_cpu(s->csw.tag),
                               p->iov.size);
 
+    if (getenv("X360_USBTRACE")) {
+        fprintf(stderr, "usb-msd: CSW   tag=%08x residue=%u status=%u\n",
+                le32_to_cpu(s->csw.tag), le32_to_cpu(s->csw.residue),
+                s->csw.status);
+    }
+
     assert(s->csw.sig == cpu_to_le32(0x53425355));
     len = MIN(sizeof(s->csw), p->iov.size);
     usb_packet_copy(p, &s->csw, len);
@@ -442,6 +448,19 @@ static void usb_msd_handle_data(USBDevice *dev, USBPacket *p)
             }
             trace_usb_msd_cmd_submit(cbw.lun, tag, cbw.flags,
                                      cbw.cmd_len, s->data_len);
+            if (getenv("X360_USBTRACE")) {
+                uint32_t lba = 0, nblk = 0;
+                /* READ(10) / WRITE(10) */
+                if (cbw.cmd[0] == 0x28 || cbw.cmd[0] == 0x2a) {
+                    lba = (cbw.cmd[2] << 24) | (cbw.cmd[3] << 16) |
+                          (cbw.cmd[4] << 8) | cbw.cmd[5];
+                    nblk = (cbw.cmd[7] << 8) | cbw.cmd[8];
+                }
+                fprintf(stderr, "usb-msd: CBW   tag=%08x lun=%d %s cmd_len=%d "
+                        "scsi=%02x data_len=%u lba=%u nblk=%u\n", tag, cbw.lun,
+                        (cbw.flags & 0x80) ? "IN " : "OUT", cbw.cmd_len,
+                        cbw.cmd[0], s->data_len, lba, nblk);
+            }
             assert(le32_to_cpu(s->csw.residue) == 0);
             s->scsi_len = 0;
             s->req = scsi_req_new(scsi_dev, tag, cbw.lun, cbw.cmd, cbw.cmd_len, NULL);
@@ -521,6 +540,11 @@ static void usb_msd_handle_data(USBDevice *dev, USBPacket *p)
 
         case USB_MSDM_DATAIN:
             trace_usb_msd_data_in(p->iov.size, s->data_len, s->scsi_len);
+            if (getenv("X360_USBTRACE")) {
+                fprintf(stderr, "usb-msd: DATAIN iov=%zu data_len=%u "
+                        "scsi_len=%u\n", p->iov.size, s->data_len,
+                        s->scsi_len);
+            }
             if (s->scsi_len) {
                 usb_msd_copy_data(s, p);
             }
