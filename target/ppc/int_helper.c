@@ -515,10 +515,134 @@ void HELPER(VPRTYBQ)(ppc_avr_t *r, ppc_avr_t *b, uint32_t v)
             r->f32[i] = func(a->f32[i], b->f32[i], &env->vec_status);   \
         }                                                               \
     }
+/*
+ * Host-SIMD fast paths for the AltiVec float ops.  These ops always round
+ * to nearest and set no status, so a NEON result is bit-identical to
+ * softfloat's unless a lane involves a denormal (VSCR[NJ] flushing) or a
+ * NaN (propagation rules differ); vectors with any such lane take the
+ * softfloat loop.  VMX128 uses them too (xenon_vmx128.c).
+ */
+#if defined(__aarch64__) && !HOST_BIG_ENDIAN
+#include <arm_neon.h>
+
+static inline uint32x4_t vfp_den(float32x4_t x)
+{
+    uint32x4_t u = vreinterpretq_u32_f32(x);
+    return vandq_u32(vceqzq_u32(vandq_u32(u, vdupq_n_u32(0x7f800000))),
+                     vtstq_u32(u, vdupq_n_u32(0x007fffff)));
+}
+
+/* lanes that are denormal or NaN */
+static inline uint32x4_t vfp_odd(float32x4_t r)
+{
+    return vorrq_u32(vfp_den(r), vmvnq_u32(vceqq_f32(r, r)));
+}
+
+#define VFP_LD(p) vld1q_f32((const float *)(p))
+#define VFP_ST(p, v) vst1q_f32((float *)(p), (v))
+/* X360_FASTFP=0 also turns these off (for differential testing) */
+#define VFP_OK(m) likely(vmaxvq_u32(m) == 0 && ppc_xenon_fastfp_enabled())
+
+#define VARITHFP_FAST(suffix, func, neon)                               \
+    void HELPER(v##suffix)(CPUPPCState *env, ppc_avr_t *r, ppc_avr_t *a, \
+                          ppc_avr_t *b)                                 \
+    {                                                                   \
+        float32x4_t x = VFP_LD(a), y = VFP_LD(b), z = neon(x, y);       \
+        if (VFP_OK(vorrq_u32(vorrq_u32(vfp_den(x), vfp_den(y)),         \
+                             vfp_odd(z)))) {                            \
+            VFP_ST(r, z);                                               \
+            return;                                                     \
+        }                                                               \
+        for (int i = 0; i < ARRAY_SIZE(r->f32); i++) {                  \
+            r->f32[i] = func(a->f32[i], b->f32[i], &env->vec_status);   \
+        }                                                               \
+    }
+VARITHFP_FAST(addfp, float32_add, vaddq_f32)
+VARITHFP_FAST(subfp, float32_sub, vsubq_f32)
+/*
+ * FMIN/FMAX order -0 below +0 like softfloat's float32_min/max; NaN and
+ * denormal lanes (the only differences) take the softfloat loop.
+ */
+VARITHFP_FAST(minfp, float32_min, vminq_f32)
+VARITHFP_FAST(maxfp, float32_max, vmaxq_f32)
+#undef VARITHFP_FAST
+
+/* r = a * c + b (fused), or -(a * c - b) */
+static inline bool vfp_fma(ppc_avr_t *r, ppc_avr_t *a, ppc_avr_t *b,
+                           ppc_avr_t *c, bool nmsub)
+{
+    float32x4_t x = VFP_LD(a), y = VFP_LD(b), z = VFP_LD(c), t;
+
+    if (nmsub) {
+        t = vnegq_f32(vfmaq_f32(vnegq_f32(y), x, z));
+    } else {
+        t = vfmaq_f32(y, x, z);
+    }
+    if (VFP_OK(vorrq_u32(vorrq_u32(vfp_den(x), vfp_den(y)),
+                         vorrq_u32(vfp_den(z), vfp_odd(t))))) {
+        VFP_ST(r, t);
+        return true;
+    }
+    return false;
+}
+
+bool ppc_vfp_fast_mul(ppc_avr_t *r, ppc_avr_t *a, ppc_avr_t *b)
+{
+    float32x4_t x = VFP_LD(a), y = VFP_LD(b), z = vmulq_f32(x, y);
+
+    if (VFP_OK(vorrq_u32(vorrq_u32(vfp_den(x), vfp_den(y)), vfp_odd(z)))) {
+        VFP_ST(r, z);
+        return true;
+    }
+    return false;
+}
+
+/* a0*b0, then fused multiply-adds lane by lane, as softfloat does it */
+bool ppc_vfp_fast_dot(uint32_t *res, ppc_avr_t *a, ppc_avr_t *b, int n)
+{
+    float32x4_t x = VFP_LD(a), y = VFP_LD(b);
+    float acc;
+    union { float f; uint32_t u; } o;
+
+    if (!VFP_OK(vorrq_u32(vfp_den(x), vfp_den(y)))) {
+        return false;
+    }
+    /* ISA word i is host lane 3 - i */
+    acc = vgetq_lane_f32(x, 3) * vgetq_lane_f32(y, 3);
+    acc = __builtin_fmaf(vgetq_lane_f32(x, 2), vgetq_lane_f32(y, 2), acc);
+    acc = __builtin_fmaf(vgetq_lane_f32(x, 1), vgetq_lane_f32(y, 1), acc);
+    if (n == 4) {
+        acc = __builtin_fmaf(vgetq_lane_f32(x, 0), vgetq_lane_f32(y, 0), acc);
+    }
+    o.f = acc;
+    if (acc != acc || ((o.u & 0x7f800000) == 0 && (o.u & 0x7fffff))) {
+        return false;
+    }
+    *res = o.u;
+    return true;
+}
+#else
+static inline bool vfp_fma(ppc_avr_t *r, ppc_avr_t *a, ppc_avr_t *b,
+                           ppc_avr_t *c, bool nmsub)
+{
+    return false;
+}
+
+bool ppc_vfp_fast_mul(ppc_avr_t *r, ppc_avr_t *a, ppc_avr_t *b)
+{
+    return false;
+}
+
+bool ppc_vfp_fast_dot(uint32_t *res, ppc_avr_t *a, ppc_avr_t *b, int n)
+{
+    return false;
+}
+
 VARITHFP(addfp, float32_add)
 VARITHFP(subfp, float32_sub)
 VARITHFP(minfp, float32_min)
 VARITHFP(maxfp, float32_max)
+#endif
 #undef VARITHFP
 
 #define VARITHFPFMA(suffix, type)                                       \
@@ -526,6 +650,9 @@ VARITHFP(maxfp, float32_max)
                            ppc_avr_t *b, ppc_avr_t *c)                  \
     {                                                                   \
         int i;                                                          \
+        if (vfp_fma(r, a, b, c, (type) != 0)) {                         \
+            return;                                                     \
+        }                                                               \
         for (i = 0; i < ARRAY_SIZE(r->f32); i++) {                      \
             r->f32[i] = float32_muladd(a->f32[i], c->f32[i], b->f32[i], \
                                        type, &env->vec_status);         \
@@ -613,20 +740,44 @@ VABSDU(VABSDUH, u16)
 VABSDU(VABSDUW, u32)
 #undef VABSDU
 
-#define VCF(suffix, cvt, element)                                       \
+/*
+ * vcfsx/vcfux: the int->float conversion rounds to nearest like NEON's, and
+ * the 2^-uim scale (uim <= 31) is exact (the smallest nonzero result is
+ * 2^-31), so the host result is bit-identical.
+ */
+#if defined(__aarch64__) && !HOST_BIG_ENDIAN
+#define VCF_LDU(p) vld1q_u32((const uint32_t *)(p))
+#define VCF_LDS(p) vld1q_s32((const int32_t *)(p))
+#define VCF_FAST(neon_cvt, neon_ld)                                     \
+    if (ppc_xenon_fastfp_enabled()) {                                   \
+        float32x4_t f = neon_cvt(neon_ld(b));                           \
+        union { uint32_t u; float f; } sc = { (127u - uim) << 23 };     \
+        VFP_ST(r, vmulq_n_f32(f, sc.f));                                \
+        return;                                                         \
+    }
+#else
+#define VCF_FAST(neon_cvt, neon_ld)
+#endif
+#define VCF(suffix, cvt, element, fast)                                 \
     void HELPER(vcf##suffix)(CPUPPCState *env, ppc_avr_t *r,            \
                             ppc_avr_t *b, uint32_t uim)                 \
     {                                                                   \
         int i;                                                          \
                                                                         \
+        fast                                                            \
         for (i = 0; i < ARRAY_SIZE(r->f32); i++) {                      \
             float32 t = cvt(b->element[i], &env->vec_status);           \
             r->f32[i] = float32_scalbn(t, -uim, &env->vec_status);      \
         }                                                               \
     }
-VCF(ux, uint32_to_float32, u32)
-VCF(sx, int32_to_float32, s32)
+VCF(ux, uint32_to_float32, u32,
+    VCF_FAST(vcvtq_f32_u32, VCF_LDU))
+VCF(sx, int32_to_float32, s32,
+    VCF_FAST(vcvtq_f32_s32, VCF_LDS))
 #undef VCF
+#undef VCF_FAST
+#undef VCF_LDU
+#undef VCF_LDS
 
 #define VCMPNEZ(NAME, ELEM) \
 void HELPER(NAME)(ppc_vsr_t *t, ppc_vsr_t *a, ppc_vsr_t *b, uint32_t desc)  \
@@ -718,7 +869,29 @@ void HELPER(vcmpbfp_dot)(CPUPPCState *env, ppc_avr_t *r, ppc_avr_t *a,
     vcmpbfp_internal(env, r, a, b, 1);
 }
 
-#define VCT(suffix, satcvt, element)                                    \
+/*
+ * vctuxs/vctsxs: NEON's float->int conversion truncates, saturates and
+ * maps NaN to 0 exactly like these, and x * 2^uim (uim <= 31) is exact in
+ * single precision (it can only overflow to +-inf, which saturates the
+ * same way).  SAT is set when the scaled value is out of range.
+ */
+#if defined(__aarch64__) && !HOST_BIG_ENDIAN
+#define VCT_FAST(neon_cvt, lo_cmp, lo_sat, hi_sat)                      \
+    if (ppc_xenon_fastfp_enabled()) {                                   \
+        union { uint32_t u; float f; } sc = { (127u + uim) << 23 };     \
+        float32x4_t t = vmulq_n_f32(VFP_LD(b), sc.f);                   \
+        uint32x4_t o = vorrq_u32(lo_cmp(t, vdupq_n_f32(lo_sat)),        \
+                                 vcgeq_f32(t, vdupq_n_f32(hi_sat)));    \
+        vst1q_u32((uint32_t *)r, vreinterpretq_u32_##neon_cvt(t));      \
+        if (vmaxvq_u32(o)) {                                            \
+            set_vscr_sat(env);                                          \
+        }                                                               \
+        return;                                                         \
+    }
+#else
+#define VCT_FAST(neon_cvt, lo_cmp, lo_sat, hi_sat)
+#endif
+#define VCT(suffix, satcvt, element, fast)                              \
     void HELPER(vct##suffix)(CPUPPCState *env, ppc_avr_t *r,            \
                             ppc_avr_t *b, uint32_t uim)                 \
     {                                                                   \
@@ -726,6 +899,7 @@ void HELPER(vcmpbfp_dot)(CPUPPCState *env, ppc_avr_t *r, ppc_avr_t *a,
         int sat = 0;                                                    \
         float_status s = env->vec_status;                               \
                                                                         \
+        fast                                                            \
         set_float_rounding_mode(float_round_to_zero, &s);               \
         for (i = 0; i < ARRAY_SIZE(r->f32); i++) {                      \
             if (float32_is_any_nan(b->f32[i])) {                        \
@@ -743,9 +917,16 @@ void HELPER(vcmpbfp_dot)(CPUPPCState *env, ppc_avr_t *r, ppc_avr_t *a,
             set_vscr_sat(env);                                          \
         }                                                               \
     }
-VCT(uxs, cvtsduw, u32)
-VCT(sxs, cvtsdsw, s32)
+#define vreinterpretq_u32_vcvtq_u32_f32(t) vcvtq_u32_f32(t)
+#define vreinterpretq_u32_vcvtq_s32_f32(t) \
+    vreinterpretq_u32_s32(vcvtq_s32_f32(t))
+/* uxs saturates below when trunc(t) < 0 (t <= -1), sxs when t < -2^31 */
+VCT(uxs, cvtsduw, u32,
+    VCT_FAST(vcvtq_u32_f32, vcleq_f32, -1.0f, 4294967296.0f))
+VCT(sxs, cvtsdsw, s32,
+    VCT_FAST(vcvtq_s32_f32, vcltq_f32, -2147483648.0f, 2147483648.0f))
 #undef VCT
+#undef VCT_FAST
 
 typedef int64_t do_ger(uint32_t, uint32_t, uint32_t);
 
@@ -1528,6 +1709,14 @@ void HELPER(vrefp)(CPUPPCState *env, ppc_avr_t *r, ppc_avr_t *b)
 {
     int i;
 
+#if defined(__aarch64__) && !HOST_BIG_ENDIAN
+    float32x4_t x = VFP_LD(b), z = vdivq_f32(vdupq_n_f32(1.0f), x);
+    if (VFP_OK(vorrq_u32(vfp_den(x), vfp_odd(z)))) {
+        VFP_ST(r, z);
+        return;
+    }
+#endif
+
     for (i = 0; i < ARRAY_SIZE(r->f32); i++) {
         r->f32[i] = float32_div(float32_one, b->f32[i], &env->vec_status);
     }
@@ -1554,6 +1743,16 @@ VRFI(z, float_round_to_zero)
 void HELPER(vrsqrtefp)(CPUPPCState *env, ppc_avr_t *r, ppc_avr_t *b)
 {
     int i;
+
+#if defined(__aarch64__) && !HOST_BIG_ENDIAN
+    /* same two roundings as below: sqrt, then 1/x */
+    float32x4_t x = VFP_LD(b);
+    float32x4_t z = vdivq_f32(vdupq_n_f32(1.0f), vsqrtq_f32(x));
+    if (VFP_OK(vorrq_u32(vfp_den(x), vfp_odd(z)))) {
+        VFP_ST(r, z);
+        return;
+    }
+#endif
 
     for (i = 0; i < ARRAY_SIZE(r->f32); i++) {
         float32 t = float32_sqrt(b->f32[i], &env->vec_status);

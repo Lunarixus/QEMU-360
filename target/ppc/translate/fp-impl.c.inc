@@ -30,6 +30,106 @@ static void gen_set_cr1_from_fpscr(DisasContext *ctx)
 #endif
 
 /***                       Floating-Point arithmetic                       ***/
+
+#if defined(TARGET_PPC64)
+/* Op codes of helper_xenon_fp (fpu_helper.c), in its order. */
+enum {
+    XFP_ADD, XFP_ADDS, XFP_SUB, XFP_SUBS, XFP_MUL, XFP_MULS, XFP_DIV,
+    XFP_DIVS, XFP_MADD, XFP_MADDS, XFP_MSUB, XFP_MSUBS, XFP_NMADD,
+    XFP_NMADDS, XFP_NMSUB, XFP_NMSUBS, XFP_SQRT, XFP_SQRTS, XFP_FRSP,
+    XFP_FCTIW, XFP_FCTIWZ, XFP_FCTID, XFP_FCTIDZ, XFP_FCFID,
+};
+
+static int xfp_op(void *helper)
+{
+    static const struct { void *h; int op; } map[] = {
+        { gen_helper_FADD, XFP_ADD }, { gen_helper_FADDS, XFP_ADDS },
+        { gen_helper_FSUB, XFP_SUB }, { gen_helper_FSUBS, XFP_SUBS },
+        { gen_helper_FMUL, XFP_MUL }, { gen_helper_FMULS, XFP_MULS },
+        { gen_helper_FDIV, XFP_DIV }, { gen_helper_FDIVS, XFP_DIVS },
+        { gen_helper_FMADD, XFP_MADD }, { gen_helper_FMADDS, XFP_MADDS },
+        { gen_helper_FMSUB, XFP_MSUB }, { gen_helper_FMSUBS, XFP_MSUBS },
+        { gen_helper_FNMADD, XFP_NMADD }, { gen_helper_FNMADDS, XFP_NMADDS },
+        { gen_helper_FNMSUB, XFP_NMSUB }, { gen_helper_FNMSUBS, XFP_NMSUBS },
+        { gen_helper_FSQRT, XFP_SQRT }, { gen_helper_FSQRTS, XFP_SQRTS },
+        { gen_helper_FRSP, XFP_FRSP },
+        { gen_helper_FCTIW, XFP_FCTIW }, { gen_helper_FCTIWZ, XFP_FCTIWZ },
+        { gen_helper_FCTID, XFP_FCTID }, { gen_helper_FCTIDZ, XFP_FCTIDZ },
+        { gen_helper_FCFID, XFP_FCFID },
+    };
+    for (int i = 0; i < ARRAY_SIZE(map); i++) {
+        if (map[i].h == helper) {
+            return map[i].op;
+        }
+    }
+    return -1;
+}
+
+/*
+ * Xenon: one host-FPU helper call instead of reset/op/FPRF/check (see
+ * helper_xenon_fp).  X360_FASTFP=0 turns it off.
+ */
+static bool xfp_gen(DisasContext *ctx, void *helper, int frt, int fa, int fb,
+                    int fc, bool rc)
+{
+    int op;
+    TCGv_i64 a, b, c, t;
+
+    if (!ctx->xenon || !ppc_xenon_fastfp_enabled()) {
+        return false;
+    }
+    op = xfp_op(helper);
+    if (op < 0) {
+        return false;
+    }
+    a = tcg_temp_new_i64();
+    b = tcg_temp_new_i64();
+    c = tcg_temp_new_i64();
+    t = tcg_temp_new_i64();
+    get_fpr(a, fa);
+    if (fb >= 0) {
+        get_fpr(b, fb);
+    } else {
+        tcg_gen_movi_i64(b, 0);
+    }
+    if (fc >= 0) {
+        get_fpr(c, fc);
+    } else {
+        tcg_gen_movi_i64(c, 0);
+    }
+    if (ctx->xfe || !xenon_ab(ctx)) {
+        gen_helper_xenon_fp(t, tcg_env, tcg_constant_i32(op | frt << 8),
+                            a, b, c);
+    } else {
+        /*
+         * MSR FE0 = FE1 = 0 (the TB flags say so): the helper can't raise
+         * an exception, so it needs no guest state synced.  As NO_RWG, TCG
+         * keeps the guest GPRs in host registers across the call instead
+         * of spilling every dirty one first.  Its one input global, FPSCR,
+         * is stored explicitly.
+         */
+        tcg_gen_st_tl(cpu_fpscr, tcg_env, offsetof(CPUPPCState, fpscr));
+        gen_helper_xenon_fp_nt(t, tcg_env, tcg_constant_i32(op | frt << 8),
+                               a, b, c);
+    }
+    /*
+     * The helper writes FPSCR in env (and nothing else TCG holds as a
+     * global): reload it.
+     */
+    tcg_gen_ld_tl(cpu_fpscr, tcg_env, offsetof(CPUPPCState, fpscr));
+    set_fpr(frt, t);
+    if (unlikely(rc)) {
+        gen_set_cr1_from_fpscr(ctx);
+    }
+    return true;
+}
+#else
+static bool xfp_gen(DisasContext *ctx, void *helper, int frt, int fa, int fb,
+                    int fc, bool rc)
+{
+    return false;
+}
+#endif
 static bool do_helper_acb(DisasContext *ctx, arg_A *a,
                           void (*helper)(TCGv_i64, TCGv_ptr, TCGv_i64,
                                          TCGv_i64, TCGv_i64))
@@ -37,6 +137,9 @@ static bool do_helper_acb(DisasContext *ctx, arg_A *a,
     TCGv_i64 t0, t1, t2, t3;
     REQUIRE_INSNS_FLAGS(ctx, FLOAT);
     REQUIRE_FPU(ctx);
+    if (xfp_gen(ctx, helper, a->frt, a->fra, a->frc, a->frb, a->rc)) {
+        return true;
+    }
     t0 = tcg_temp_new_i64();
     t1 = tcg_temp_new_i64();
     t2 = tcg_temp_new_i64();
@@ -61,6 +164,9 @@ static bool do_helper_ab(DisasContext *ctx, arg_A_tab *a,
     TCGv_i64 t0, t1, t2;
     REQUIRE_INSNS_FLAGS(ctx, FLOAT);
     REQUIRE_FPU(ctx);
+    if (xfp_gen(ctx, helper, a->frt, a->fra, a->frb, -1, a->rc)) {
+        return true;
+    }
     t0 = tcg_temp_new_i64();
     t1 = tcg_temp_new_i64();
     t2 = tcg_temp_new_i64();
@@ -83,6 +189,9 @@ static bool do_helper_ac(DisasContext *ctx, arg_A_tac *a,
     TCGv_i64 t0, t1, t2;
     REQUIRE_INSNS_FLAGS(ctx, FLOAT);
     REQUIRE_FPU(ctx);
+    if (xfp_gen(ctx, helper, a->frt, a->fra, a->frc, -1, a->rc)) {
+        return true;
+    }
     t0 = tcg_temp_new_i64();
     t1 = tcg_temp_new_i64();
     t2 = tcg_temp_new_i64();
@@ -104,6 +213,9 @@ static bool do_round_convert(DisasContext *ctx, arg_X_tb_rc *a,
 {
     TCGv_i64 t0, t1;
     REQUIRE_FPU(ctx);
+    if (xfp_gen(ctx, helper, a->rt, a->rb, -1, -1, a->rc)) {
+        return true;
+    }
     t0 = tcg_temp_new_i64();
     t1 = tcg_temp_new_i64();
     gen_reset_fpstatus();
@@ -168,6 +280,9 @@ static bool do_helper_fsqrt(DisasContext *ctx, arg_A_tb *a,
 
     REQUIRE_INSNS_FLAGS(ctx, FLOAT_FSQRT);
     REQUIRE_FPU(ctx);
+    if (xfp_gen(ctx, helper, a->frt, a->frb, -1, -1, a->rc)) {
+        return true;
+    }
 
     t0 = tcg_temp_new_i64();
     t1 = tcg_temp_new_i64();

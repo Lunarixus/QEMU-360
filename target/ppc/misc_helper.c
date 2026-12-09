@@ -63,6 +63,8 @@ void HELPER(spr_core_write_generic)(CPUPPCState *env, uint32_t sprn,
 }
 
 #if defined(TARGET_PPC64)
+int xenon_cpu_ab = -1;                  /* see cpu.h */
+
 /*
  * Xenon low-priority hint (or r1,r1,r1 / or r31,r31,r31 / or r6,r6,r6).
  * The kernel idle loop and spin-waits run these every iteration.  On the

@@ -182,6 +182,11 @@ static uint32_t hreg_compute_hflags_value(CPUPPCState *env)
     if (env->spr[SPR_LPCR] & LPCR_GTSE) {
         hflags |= 1 << HFLAGS_GTSE;
     }
+#if defined(TARGET_PPC64)
+    if (env->xenon && (msr & ((1ull << MSR_FE0) | (1ull << MSR_FE1)))) {
+        hflags |= 1 << HFLAGS_XFE;
+    }
+#endif
     if (env->spr[SPR_LPCR] & LPCR_HR) {
         hflags |= 1 << HFLAGS_HR;
     }

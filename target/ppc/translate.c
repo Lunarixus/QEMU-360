@@ -173,6 +173,7 @@ struct DisasContext {
     /* Routine used to access memory */
     bool pr, hv, dr, le_mode;
     bool xenon;        /* update forms keep the full 64-bit EA in RA */
+    bool xfe;          /* Xenon: MSR FE0|FE1, FP exceptions may trap */
     bool lazy_tlb_flush;
     bool need_access_type;
     int mem_idx;
@@ -4406,6 +4407,15 @@ static bool trans_ICBIEP(DisasContext *ctx, arg_X_ea *a)
 
 #include "translate/fixedpoint-impl.c.inc"
 
+static inline bool xenon_ab(DisasContext *ctx)
+{
+    if (unlikely(xenon_cpu_ab < 0)) {
+        const char *e = getenv("X360_CPU_AB");
+        xenon_cpu_ab = !e || atoi(e) != 0;
+    }
+    return ctx->xenon && xenon_cpu_ab;
+}
+
 #include "translate/fp-impl.c.inc"
 
 #include "translate/vmx-impl.c.inc"
@@ -5035,6 +5045,7 @@ static void ppc_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     ctx->insns_flags = env->insns_flags;
     ctx->insns_flags2 = env->insns_flags2;
     ctx->xenon = env->xenon;
+    ctx->xfe = (hflags >> HFLAGS_XFE) & 1;
     ctx->access_type = -1;
     ctx->need_access_type = !mmu_is_64bit(env->mmu_model);
     ctx->le_mode = (hflags >> HFLAGS_LE) & 1;

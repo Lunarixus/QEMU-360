@@ -867,6 +867,7 @@ enum {
     HFLAGS_TM = 8,   /* computed from MSR_TM */
     HFLAGS_BE = 9,   /* MSR_BE -- from elsewhere on embedded ppc */
     HFLAGS_SE = 10,  /* MSR_SE -- from elsewhere on embedded ppc */
+    HFLAGS_XFE = 11, /* Xenon: MSR_FE0 | MSR_FE1 (FP exceptions can trap) */
     HFLAGS_FP = 13,  /* MSR_FP */
     HFLAGS_PR = 14,  /* MSR_PR */
     HFLAGS_PMCC0 = 15,  /* MMCR0 PMCC bit 0 */
@@ -881,6 +882,16 @@ enum {
     HFLAGS_IMMU_IDX = 26, /* 26..28 -- the composite immu_idx */
     HFLAGS_DMMU_IDX = 29, /* 29..31 -- the composite dmmu_idx */
 };
+
+/*
+ * Xenon translation switch (X360_CPU_AB, also X360_CTL cpuab=0|1):
+ * 1 = NO_RWG FP helper and inline vsldoi / vmrg[hl]w.  Read at translate
+ * time; changing it flushes the TB cache.
+ */
+extern int xenon_cpu_ab;
+
+/* X360_PERF: why the Xenon FP fast path fell back to softfloat, by site */
+extern uint64_t xfp_soft_why[32];
 
 /*****************************************************************************/
 /* Floating point status and control register                                */

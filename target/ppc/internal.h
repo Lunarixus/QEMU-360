@@ -343,4 +343,17 @@ size_t ppc_get_note_size(const CPUState *cs, int class, int machine,
                          int nr_cpus);
 #endif
 
+/* Xenon fast FP paths (X360_FASTFP=0 turns them off) */
+extern int ppc_xfp_state;
+void ppc_xfp_init(void);
+static inline bool ppc_xenon_fastfp_enabled(void)
+{
+    if (unlikely(ppc_xfp_state < 0)) {
+        ppc_xfp_init();
+    }
+    return ppc_xfp_state;
+}
+bool ppc_vfp_fast_mul(ppc_avr_t *r, ppc_avr_t *a, ppc_avr_t *b);
+bool ppc_vfp_fast_dot(uint32_t *res, ppc_avr_t *a, ppc_avr_t *b, int n);
+
 #endif /* PPC_INTERNAL_H */

@@ -17,6 +17,7 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 #include "qemu/osdep.h"
+#include <float.h>
 #include "cpu.h"
 #include "exec/helper-proto.h"
 #include "internal.h"
@@ -3657,3 +3658,430 @@ void HELPER(XVF64GERNN)(CPUPPCState *env, ppc_vsr_t *a, ppc_vsr_t *b,
     vsxger(env, a, b, at, mask, true, true, true, vsxger_mul64,
            vsxger_muladd64, vsxger_zero64);
 }
+
+#if defined(TARGET_PPC64)
+/*
+ * Xenon fast scalar FP.  The generic path makes four helper calls per
+ * arithmetic instruction (reset flags, softfloat op, FPRF, status check)
+ * and softfloat never takes its host-FPU shortcut because PPC clears the
+ * flags first.  Here one helper does the op on the host FPU and derives
+ * FPSCR (FPRF, FI, XX, FX) from the host exception flags.  Anything the
+ * host result can't stand in for exactly - a NaN result, invalid, divide
+ * by zero, overflow, underflow, a non-default rounding mode, NI or any
+ * enabled exception - is redone with softfloat.  Like the generic path,
+ * FR is never set.  Single-precision ops round the double result to
+ * single; the one case where that double rounding could differ goes to
+ * softfloat too.
+ */
+enum {
+    XFP_ADD, XFP_ADDS, XFP_SUB, XFP_SUBS, XFP_MUL, XFP_MULS, XFP_DIV,
+    XFP_DIVS, XFP_MADD, XFP_MADDS, XFP_MSUB, XFP_MSUBS, XFP_NMADD,
+    XFP_NMADDS, XFP_NMSUB, XFP_NMSUBS, XFP_SQRT, XFP_SQRTS, XFP_FRSP,
+    XFP_FCTIW, XFP_FCTIWZ, XFP_FCTID, XFP_FCTIDZ, XFP_FCFID,
+};
+
+int ppc_xfp_state = -1;
+
+void ppc_xfp_init(void)
+{
+    const char *s = getenv("X360_FASTFP");
+    ppc_xfp_state = !s || atoi(s) != 0;
+}
+
+static uint64_t xfp_soft(CPUPPCState *env, unsigned op, unsigned frt,
+                         uint64_t a, uint64_t b, uint64_t c, uintptr_t ra)
+{
+    static const int madd_flags[4] = {
+        MADD_FLGS, MSUB_FLGS, NMADD_FLGS, NMSUB_FLGS
+    };
+    float_status *st = &env->fp_status;
+    uint64_t r;
+    int flags;
+
+    set_float_exception_flags(0, st);
+    switch (op) {
+    case XFP_ADD:
+        r = float64_add(a, b, st);
+        addsub_flags_handler(env, get_float_exception_flags(st), ra);
+        break;
+    case XFP_ADDS:
+        r = float64r32_add(a, b, st);
+        addsub_flags_handler(env, get_float_exception_flags(st), ra);
+        break;
+    case XFP_SUB:
+        r = float64_sub(a, b, st);
+        addsub_flags_handler(env, get_float_exception_flags(st), ra);
+        break;
+    case XFP_SUBS:
+        r = float64r32_sub(a, b, st);
+        addsub_flags_handler(env, get_float_exception_flags(st), ra);
+        break;
+    case XFP_MUL:
+        r = float64_mul(a, b, st);
+        mul_flags_handler(env, get_float_exception_flags(st), ra);
+        break;
+    case XFP_MULS:
+        r = float64r32_mul(a, b, st);
+        mul_flags_handler(env, get_float_exception_flags(st), ra);
+        break;
+    case XFP_DIV:
+        r = float64_div(a, b, st);
+        div_flags_handler(env, get_float_exception_flags(st), ra);
+        break;
+    case XFP_DIVS:
+        r = float64r32_div(a, b, st);
+        div_flags_handler(env, get_float_exception_flags(st), ra);
+        break;
+    case XFP_MADD: case XFP_MSUB: case XFP_NMADD: case XFP_NMSUB:
+        r = do_fmadd(env, a, b, c, madd_flags[(op - XFP_MADD) / 2], ra);
+        break;
+    case XFP_MADDS: case XFP_MSUBS: case XFP_NMADDS: case XFP_NMSUBS:
+        r = do_fmadds(env, a, b, c, madd_flags[(op - XFP_MADD) / 2], ra);
+        break;
+    case XFP_SQRT: case XFP_SQRTS:
+        r = op == XFP_SQRT ? float64_sqrt(a, st) : float64r32_sqrt(a, st);
+        flags = get_float_exception_flags(st);
+        if (unlikely(flags & float_flag_invalid)) {
+            float_invalid_op_sqrt(env, flags, 1, ra);
+        }
+        break;
+    case XFP_FRSP:
+        r = do_frsp(env, a, ra);
+        break;
+    case XFP_FCTIW: case XFP_FCTIWZ: case XFP_FCTID: case XFP_FCTIDZ:
+        switch (op) {
+        case XFP_FCTIW:
+            r = float64_to_int32(a, st);
+            break;
+        case XFP_FCTIWZ:
+            r = float64_to_int32_round_to_zero(a, st);
+            break;
+        case XFP_FCTID:
+            r = float64_to_int64(a, st);
+            break;
+        default:
+            r = float64_to_int64_round_to_zero(a, st);
+            break;
+        }
+        flags = get_float_exception_flags(st);
+        if (unlikely(flags & float_flag_invalid)) {
+            r = float_invalid_cvt(env, flags, r,
+                                  op <= XFP_FCTIWZ ? 0x80000000U
+                                                   : 0x8000000000000000ULL,
+                                  1, ra);
+        }
+        *cpu_fpr_ptr(env, frt) = r;
+        do_float_check_status(env, true, ra);
+        return r;
+    case XFP_FCFID:
+        r = int64_to_float64(a, st);
+        break;
+    default:
+        g_assert_not_reached();
+    }
+    /*
+     * The generic path writes FRT before the status check, which may raise
+     * a deferred (enabled) exception: do the same.
+     */
+    *cpu_fpr_ptr(env, frt) = r;
+    HELPER(compute_fprf_float64)(env, r);
+    do_float_check_status(env, true, ra);
+    return r;
+}
+
+/*
+ * Error-free transforms tell whether a host result was rounded; reading or
+ * clearing the host FPSR costs 4-15 ns a time on Apple cores, more than
+ * the whole operation.  They are exact while nothing overflows or is tiny,
+ * so such results (and zero results that could come from underflow) go to
+ * softfloat instead.
+ */
+#define XFP_TINY 0x0400000000000000ULL      /* |r| below 2^-959 */
+
+static inline uint64_t xfp_bits(double d)
+{
+    union { double d; uint64_t u; } x = { .d = d };
+    return x.u;
+}
+
+static inline bool xfp_twosum_inexact(double x, double y, double r)
+{
+    double bp = r - x;
+    double err = (x - (r - bp)) + (y - bp);
+    return err != 0;
+}
+
+/* X360_PERF: why the fast path fell back to softfloat (site number) */
+uint64_t xfp_soft_why[32];
+
+/* redo the operation with softfloat, counting why (site n) */
+#define XFP_SOFT(n) do {                                \
+        qatomic_inc(&xfp_soft_why[n]);                  \
+        goto soft;                                      \
+    } while (0)
+
+static inline uint64_t xenon_fp_impl(CPUPPCState *env, uint32_t code,
+                                     uint64_t a, uint64_t b, uint64_t c,
+                                     uintptr_t ra);
+
+uint64_t HELPER(xenon_fp)(CPUPPCState *env, uint32_t code, uint64_t a,
+                          uint64_t b, uint64_t c)
+{
+    return xenon_fp_impl(env, code, a, b, c, GETPC());
+}
+
+/* MSR FE0 = FE1 = 0: never raises (TCG_CALL_NO_RWG) */
+uint64_t HELPER(xenon_fp_nt)(CPUPPCState *env, uint32_t code, uint64_t a,
+                             uint64_t b, uint64_t c)
+{
+    return xenon_fp_impl(env, code, a, b, c, GETPC());
+}
+
+static inline uint64_t xenon_fp_impl(CPUPPCState *env, uint32_t code,
+                                     uint64_t a, uint64_t b, uint64_t c,
+                                     uintptr_t ra)
+{
+    unsigned op = code & 0xff, frt = code >> 8;
+    union { uint64_t u; double d; } ua = { a }, ub = { b }, uc = { c };
+    double x = ua.d, y = ub.d, z = uc.d, r, hi;
+    bool inexact, single = false, neg_result = false, tiny_inexact = false;
+    uint64_t rb, mag;
+    unsigned e;
+    target_ulong fprf;
+
+    if (unlikely(env->fpscr & (FP_RN | FP_NI | FP_ENABLES))) {
+        XFP_SOFT(1);
+    }
+    switch (op) {
+    case XFP_ADDS: case XFP_SUBS:
+        single = true;
+        /* fall through */
+    case XFP_ADD: case XFP_SUB:
+        if (op == XFP_SUB || op == XFP_SUBS) {
+            y = -y;
+        }
+        r = x + y;
+        if (unlikely(__builtin_isinf(r))) {
+            XFP_SOFT(2);
+        }
+        inexact = xfp_twosum_inexact(x, y, r);
+        break;
+    case XFP_MULS:
+        single = true;
+        /* fall through */
+    case XFP_MUL:
+        r = x * y;
+        if (unlikely(__builtin_isinf(r))) {
+            /* inf * finite is exact; finite * finite is an overflow */
+            if (!__builtin_isinf(x) && !__builtin_isinf(y)) {
+                XFP_SOFT(3);
+            }
+            inexact = false;
+            break;
+        }
+        if (unlikely(r == 0) && x != 0 && y != 0) {
+            XFP_SOFT(4);
+        }
+        inexact = __builtin_fma(x, y, -r) != 0;
+        break;
+    case XFP_DIVS:
+        single = true;
+        /* fall through */
+    case XFP_DIV:
+        if (unlikely(y == 0)) {
+            XFP_SOFT(5);
+        }
+        r = x / y;
+        if (unlikely(__builtin_isinf(r))) {
+            if (!__builtin_isinf(x)) {
+                /* overflow */
+                XFP_SOFT(6);
+            }
+            inexact = false;                    /* inf / finite */
+            break;
+        }
+        if (unlikely(r == 0) && x != 0) {
+            if (!__builtin_isinf(y)) {
+                /* underflow */
+                XFP_SOFT(7);
+            }
+            inexact = false;                    /* finite / inf */
+            break;
+        }
+        if (x == 0) {
+            inexact = false;                    /* 0 / finite or 0 / inf */
+            break;
+        }
+        if (unlikely((xfp_bits(x) & ~(1ULL << 63)) < XFP_TINY)) {
+            /* remainder not representable */
+            XFP_SOFT(8);
+        }
+        inexact = __builtin_fma(-r, y, x) != 0;
+        break;
+    case XFP_MADDS: case XFP_MSUBS: case XFP_NMADDS: case XFP_NMSUBS:
+        single = true;
+        /* fall through */
+    case XFP_MADD: case XFP_MSUB: case XFP_NMADD: case XFP_NMSUB:
+        if (op == XFP_MSUB || op == XFP_MSUBS ||
+            op == XFP_NMSUB || op == XFP_NMSUBS) {
+            z = -z;
+        }
+        neg_result = op >= XFP_NMADD;
+        r = __builtin_fma(x, y, z);
+        hi = x * y;
+        if (unlikely(!__builtin_isfinite(hi) || !__builtin_isfinite(r) ||
+                     !__builtin_isfinite(z))) {
+            XFP_SOFT(9);
+        }
+        if (unlikely(r == 0) && hi != 0) {
+            XFP_SOFT(10);
+        }
+        if (unlikely((xfp_bits(hi) & ~(1ULL << 63)) < XFP_TINY &&
+                     x != 0 && y != 0)) {
+            /* product error not representable */
+            XFP_SOFT(11);
+        }
+        {
+            /*
+             * ErrFma (Boldo & Muller): x*y + z = r + e1 + e2 exactly, with
+             * (e1, e2) = Fast2Sum(gamma, z1); both are zero iff
+             * gamma == -z1.
+             */
+            double lo = __builtin_fma(x, y, -hi);
+            double a1 = z + lo, t = a1 - z;
+            double z1 = (z - (a1 - t)) + (lo - t);          /* 2Sum(z, lo) */
+            double b1 = hi + a1, t2 = b1 - hi;
+            double b2 = (hi - (b1 - t2)) + (a1 - t2);       /* 2Sum(hi, a1) */
+            double gamma = (b1 - r) + b2;
+            inexact = gamma != -z1;
+        }
+        break;
+    case XFP_SQRTS:
+        single = true;
+        /* fall through */
+    case XFP_SQRT:
+        if (unlikely(x < 0 || __builtin_isinf(x))) {
+            XFP_SOFT(12);
+        }
+        r = __builtin_sqrt(x);
+        inexact = __builtin_fma(r, r, -x) != 0;
+        break;
+    case XFP_FRSP:
+        r = x;
+        inexact = false;
+        single = true;
+        break;
+    case XFP_FCTIW: case XFP_FCTIWZ: case XFP_FCTID: case XFP_FCTIDZ: {
+        /* in range and not NaN: the host conversion is exact */
+        double t = (op == XFP_FCTIW || op == XFP_FCTID) ? __builtin_rint(x)
+                                                         : __builtin_trunc(x);
+        uint64_t ret;
+
+        if (op <= XFP_FCTIWZ) {
+            if (unlikely(!(t >= -2147483648.0 && t <= 2147483647.0))) {
+                XFP_SOFT(13);
+            }
+            ret = (uint64_t)(int64_t)(int32_t)t;    /* as softfloat's int32 */
+        } else {
+            if (unlikely(!(t >= -9223372036854775808.0 &&
+                           t < 9223372036854775808.0))) {
+                XFP_SOFT(14);
+            }
+            ret = (uint64_t)(int64_t)t;
+        }
+        /* FPRF is left alone; FI/XX as for any rounding */
+        env->fpscr &= ~FP_FI;
+        if (t != x) {
+            env->fpscr |= FP_XX | FP_FX | FP_FI;
+        }
+        return ret;
+    }
+    case XFP_FCFID:
+        r = (double)(int64_t)a;
+        inexact = r >= 9223372036854775808.0 ? true : (int64_t)r != (int64_t)a;
+        break;
+    default:
+        g_assert_not_reached();
+    }
+    if (unlikely(__builtin_isnan(r))) {
+        XFP_SOFT(15);
+    }
+    if (single) {
+        float f;
+
+        /*
+         * Double rounding (op to double, then to single) can only differ
+         * from softfloat's single rounding when the inexact double result
+         * lies exactly halfway between two singles.
+         */
+        if (unlikely(inexact &&
+                     (xfp_bits(r) & 0x1fffffffULL) == 0x10000000ULL)) {
+            XFP_SOFT(16);
+        }
+        f = (float)r;
+
+        if (unlikely(__builtin_isinf(f) && !__builtin_isinf(r))) {
+            /* overflow */
+            XFP_SOFT(17);
+        }
+        if (unlikely(__builtin_fabsf(f) < 2 * __FLT_MIN__ && r != 0)) {
+            /*
+             * Tiny single result.  PPC detects tininess before rounding:
+             * the exact result is within half a double ulp of r, so
+             * |r| < 2^-126 is tiny except right below the boundary, and
+             * |r| > 2^-126 is not.  Rounding r to a denormal single matches
+             * softfloat's single rounding unless an inexact r lies exactly
+             * on a midpoint of the 2^-149 grid.  Tiny + inexact sets UX
+             * (UE=0).
+             */
+            double ar = __builtin_fabs(r);
+
+            if (ar < FLT_MIN) {
+                double s = __builtin_ldexp(ar, 149);
+                if (unlikely(inexact &&
+                             (s - __builtin_floor(s) == 0.5 ||
+                              ar == __builtin_nextafter(FLT_MIN, 0)))) {
+                    /* tiny, ambiguous */
+                    XFP_SOFT(18);
+                }
+                inexact |= (double)f != r;
+                if (inexact) {
+                    tiny_inexact = true;
+                }
+            } else if (unlikely(ar == FLT_MIN && inexact)) {
+                /* at the boundary */
+                XFP_SOFT(20);
+            }
+        }
+        inexact |= (double)f != r;
+        r = f;
+    }
+    if (neg_result) {
+        r = -r;
+    }
+    rb = xfp_bits(r);
+    mag = rb & ~(1ULL << 63);
+    if (unlikely(mag < XFP_TINY && mag != 0)) {
+        XFP_SOFT(19);
+    }
+    e = mag >> 52;
+    if (likely(e != 0 && e != 0x7ff)) {
+        fprf = (rb >> 63) ? 0x08 : 0x04;
+    } else if (e == 0x7ff) {
+        fprf = (rb >> 63) ? 0x09 : 0x05;
+    } else {
+        fprf = (rb >> 63) ? 0x12 : 0x02;
+    }
+    env->fpscr = (env->fpscr & ~(FP_FPRF | FP_FI)) | (fprf << FPSCR_FPRF);
+    if (inexact) {
+        env->fpscr |= FP_XX | FP_FX | FP_FI;
+    }
+    if (tiny_inexact) {
+        env->fpscr |= FP_UX | FP_FX;
+    }
+    return rb;
+
+soft:
+    return xfp_soft(env, op, frt, a, b, c, ra);
+}
+#endif
