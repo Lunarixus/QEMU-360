@@ -2302,6 +2302,65 @@ static int ppc_next_unmasked_interrupt(CPUPPCState *env)
 void ppc_maybe_interrupt(CPUPPCState *env)
 {
     CPUState *cs = env_cpu(env);
+
+    /*
+     * Nothing pending and no hard interrupt requested: the locked path
+     * below would do nothing.  Whoever raises an interrupt sets the
+     * pending bit and requests delivery under the BQL itself, so this
+     * check cannot lose one.  (mtmsrd in kernel spinlocks calls this
+     * constantly; taking the BQL here was a large share of vCPU time.)
+     */
+    static int fast = -1;
+    if (unlikely(fast < 0)) {
+        fast = !getenv("X360_NOFASTIRQ");
+    }
+    /*
+     * Both callers come here right after their own store: the vCPU after
+     * changing MSR (mtmsrd/rfid/wrteei), a raiser after setting a bit in
+     * pending_interrupts (ppc_set_irq, under the BQL).  Each then reads the
+     * other's variable (pending_interrupts below, MSR in
+     * ppc_next_unmasked_interrupt).  Without a full barrier between store
+     * and load both can miss each other: the vCPU sees nothing pending and
+     * returns, the raiser sees the stale MSR[EE]=0 and clears the request,
+     * leaving EXT pending with EE=1 and no HARD request, so the interrupt
+     * waits until something else kicks the vCPU.
+     */
+    smp_mb();
+    if (fast) {
+        uint32_t pend = qatomic_read(&env->pending_interrupts);
+        bool hard = qatomic_read(&cs->interrupt_request) & CPU_INTERRUPT_HARD;
+        if (!pend && !hard) {
+            return;
+        }
+        /*
+         * Something is pending; if the HARD request already matches what
+         * the locked path would decide (typically an external interrupt
+         * held while MSR[EE]=0 in a spinlock): nothing to change.  Only
+         * this vCPU's own state is read besides pending_interrupts, whose
+         * writers update the request themselves under the BQL.
+         */
+        static int masked_fast = -1;
+        if (unlikely(masked_fast < 0)) {
+            masked_fast = !getenv("X360_NOMASKEDFAST");
+        }
+        if (masked_fast && pend) {
+            bool want = ppc_next_unmasked_interrupt(env) != 0;
+            if (!want && !hard) {
+                return;
+            }
+            /*
+             * Deliverable and already requested: the request alone does not
+             * make the vCPU leave its chained TBs (an exit taken while the
+             * interrupt was masked consumed the exit flag), so re-arm the
+             * exit as cpu_interrupt() would.  Only safe on the vCPU's own
+             * thread; others take the locked path and kick.
+             */
+            if (want && hard && current_cpu == cs) {
+                qatomic_set(&cs->neg.icount_decr.u16.high, -1);
+                return;
+            }
+        }
+    }
     BQL_LOCK_GUARD();
 
     if (ppc_next_unmasked_interrupt(env)) {
