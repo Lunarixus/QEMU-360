@@ -24,6 +24,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "system/runstate.h"
 #include "exec/cpu-common.h"
 #include "system/tcg.h"
 #include "system/replay.h"
@@ -94,6 +95,21 @@ static void *mttcg_cpu_thread_fn(void *arg)
 
             bql_unlock();
             excp = tcg_cpu_exec(cpu);
+            /*
+             * A pause (EXCP_HLT from a priority-hint nop with halted left
+             * clear) that leaves nothing for this loop to do: re-enter
+             * without the BQL round trip, so idle vCPUs do not contend
+             * with busy ones for the BQL.  Anything pending - stop, queued
+             * work, a kick, a halt, a VM state change - still takes the
+             * normal path below.
+             */
+            while (excp == EXCP_HLT && !qatomic_read(&cpu->halted) &&
+                   !qatomic_read(&cpu->stop) && cpu_work_list_empty(cpu) &&
+                   !qatomic_read(&cpu->exit_request) &&
+                   !qatomic_read(&cpu->thread_kicked) &&
+                   runstate_is_running()) {
+                excp = tcg_cpu_exec(cpu);
+            }
             bql_lock();
             switch (excp) {
             case EXCP_DEBUG:
