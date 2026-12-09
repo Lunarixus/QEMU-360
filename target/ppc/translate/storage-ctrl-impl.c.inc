@@ -258,6 +258,11 @@ static bool do_tlbie(DisasContext *ctx, arg_X_tlbie *a, bool local)
     if (local) {
         return true;
     }
+    if (ctx->xenon) {
+        /* the helper's per-page flushes are complete with LPCR[TL] */
+        gen_helper_xenon_tlbie_global(tcg_env);
+        return true;
+    }
 
     t1 = tcg_temp_new_i32();
     tcg_gen_ld_i32(t1, tcg_env, offsetof(CPUPPCState, tlb_need_flush));

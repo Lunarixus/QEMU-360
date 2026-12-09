@@ -161,6 +161,7 @@ struct PPCHash64Options {
 
 extern const PPCHash64Options ppc_hash64_opts_basic;
 extern const PPCHash64Options ppc_hash64_opts_POWER7;
+extern const PPCHash64Options ppc_hash64_opts_xenon;
 
 static inline bool ppc_hash64_has(PowerPCCPU *cpu, unsigned feature)
 {
@@ -177,5 +178,16 @@ static inline void ppc_hash64_finalize(PowerPCCPU *cpu)
 {
 }
 #endif
+
+bool xenon_ea_to_vpn(PowerPCCPU *cpu, target_ulong ea, uint64_t *vpn);
+int64_t xenon_tlbwatch_page(void);
+void xenon_tlb_index_reset(CPUPPCState *env);
+void xenon_tlb_link(CPUPPCState *env, unsigned slot);
+void xenon_tlb_unlink(CPUPPCState *env, unsigned slot);
+#define XENON_DROP_MAX 8
+int xenon_tlb_drop_page(CPUPPCState *env, uint64_t page, uint64_t *ea,
+                        unsigned *shift, int *nr);
+void xenon_tlb_shadow_add(uint64_t vpn, unsigned shift, uint64_t pte0,
+                          uint64_t pte1);
 
 #endif /* MMU_HASH64_H */

@@ -1424,6 +1424,14 @@ static void powerpc_excp_books(PowerPCCPU *cpu, int excp)
      * overridden
      */
     new_msr = env->msr & (((target_ulong)1 << MSR_ME) | MSR_HVB);
+    if (env->xenon) {
+        /*
+         * Xenon delivers every interrupt to the hypervisor: the 360 kernel
+         * runs with HV=0 and the vectors at HRMOR are the hypervisor's
+         * (they start with mfspr HSPRG0).  xenon-emu does the same.
+         */
+        new_msr |= MSR_HVB;
+    }
 
     /*
      * check for special resume at 0x100 from doze/nap/sleep/winkle on
@@ -1441,6 +1449,26 @@ static void powerpc_excp_books(PowerPCCPU *cpu, int excp)
      */
     if (excp == POWERPC_EXCP_HV_EMU && !(env->msr_mask & MSR_HVB) &&
             !books_vhyp_handles_hv_excp(cpu)) {
+        excp = POWERPC_EXCP_PROGRAM;
+    }
+    /*
+     * Xenon (ISA 2.03) has no emulation-assistance interrupt: an illegal
+     * or unimplemented instruction raises a program interrupt (0x700).
+     * Log it, since here it usually means an instruction QEMU lacks.
+     */
+    if (excp == POWERPC_EXCP_HV_EMU &&
+        env->excp_vectors[POWERPC_EXCP_HV_EMU] == (target_ulong)-1ULL) {
+        uint8_t op[4] = { 0 };
+
+        cpu_memory_rw_debug(env_cpu(env), env->nip, op, 4, false);
+        qemu_log_mask(LOG_UNIMP | LOG_GUEST_ERROR,
+                      "xenon: illegal instruction %02x%02x%02x%02x at "
+                      TARGET_FMT_lx " (msr " TARGET_FMT_lx " cpu %d hrmor "
+                      TARGET_FMT_lx " lr " TARGET_FMT_lx " srr0 "
+                      TARGET_FMT_lx " hsrr0 " TARGET_FMT_lx ")\n",
+                      op[0], op[1], op[2], op[3], env->nip, env->msr,
+                      env_cpu(env)->cpu_index, env->spr[SPR_HRMOR], env->lr,
+                      env->spr[SPR_SRR0], env->spr[SPR_HSRR0]);
         excp = POWERPC_EXCP_PROGRAM;
     }
 

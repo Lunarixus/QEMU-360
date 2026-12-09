@@ -18,6 +18,7 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 #include "qemu/osdep.h"
+#include "qemu/cutils.h"
 #include "qemu/units.h"
 #include "cpu.h"
 #include "exec/page-protection.h"
@@ -803,6 +804,305 @@ unsigned ppc_hash64_hpte_page_shift_noslb(PowerPCCPU *cpu,
     return 0;
 }
 
+/*
+ * Debug aid (X360_TLBSHADOW=1): remember every TLB entry ever loaded, so
+ * the monitor's memsave/x can translate pages the hypervisor has since
+ * evicted.  Never used for guest-visible translation.
+ */
+typedef struct XenonShadowPte {
+    uint64_t pte0, pte1;
+} XenonShadowPte;
+static GHashTable *xenon_shadow;
+static GMutex xenon_shadow_lock;     /* vCPU threads add concurrently */
+
+void xenon_tlb_shadow_add(uint64_t vpn, unsigned shift, uint64_t pte0,
+                          uint64_t pte1)
+{
+    static int enabled = -1;
+    XenonShadowPte *e;
+
+    if (enabled < 0) {
+        enabled = getenv("X360_TLBSHADOW") != NULL;
+    }
+    if (!enabled || !(pte0 & HPTE64_V_VALID)) {
+        return;
+    }
+    uint64_t *k = g_new(uint64_t, 1);
+    *k = ((vpn >> (shift - 12)) << 8) | shift;
+    e = g_new(XenonShadowPte, 1);
+    e->pte0 = pte0;
+    e->pte1 = pte1;
+    g_mutex_lock(&xenon_shadow_lock);
+    if (!xenon_shadow) {
+        xenon_shadow = g_hash_table_new_full(g_int64_hash, g_int64_equal,
+                                             g_free, g_free);
+    }
+    g_hash_table_replace(xenon_shadow, k, e);
+    g_mutex_unlock(&xenon_shadow_lock);
+}
+
+static bool xenon_tlb_shadow_lookup(uint64_t vpn, ppc_hash_pte64_t *pte,
+                                    unsigned *pshift)
+{
+    static const unsigned shifts[] = { 12, 16, 20, 24 };
+
+    bool found = false;
+
+    g_mutex_lock(&xenon_shadow_lock);
+    for (int i = 0; xenon_shadow && i < ARRAY_SIZE(shifts); i++) {
+        uint64_t k = ((vpn >> (shifts[i] - 12)) << 8) | shifts[i];
+        XenonShadowPte *e = g_hash_table_lookup(xenon_shadow, &k);
+        if (e) {
+            pte->pte0 = e->pte0;
+            pte->pte1 = e->pte1;
+            *pshift = shifts[i];
+            found = true;
+            break;
+        }
+    }
+    g_mutex_unlock(&xenon_shadow_lock);
+    return found;
+}
+
+/*
+ * Debug aid (X360_TLBWATCH=<hex EA>): log software-TLB loads, tlbie and
+ * translations that touch that 4K page (EA bits 12-27).  -1 when off.
+ */
+int64_t xenon_tlbwatch_page(void)
+{
+    static int64_t page = -2;
+
+    if (page == -2) {
+        const char *s = getenv("X360_TLBWATCH");
+        uint64_t ea = 0;
+
+        if (s && !qemu_strtou64(s, NULL, 16, &ea)) {
+            page = (int64_t)((ea & 0x0fffffff) >> 12);
+        } else {
+            page = -1;
+        }
+    }
+    return page;
+}
+
+/*
+ * Xenon tlbie/tlbiel: the kernel passes a plain effective address; the
+ * segment's VSID (from this thread's SLB) completes it into the VPN that
+ * software TLB entries are tagged with.  False if no SLB entry covers it.
+ */
+bool xenon_ea_to_vpn(PowerPCCPU *cpu, target_ulong ea, uint64_t *vpn)
+{
+    ppc_slb_t *slb = slb_lookup(cpu, ea);
+
+    if (!slb) {
+        return false;
+    }
+    *vpn = (((slb->vsid & SLB_VSID_VSID) >> SLB_VSID_SHIFT) << 16) |
+           ((ea & ~SEGMENT_MASK_256M) >> 12);
+    return true;
+}
+
+/*
+ * Software TLB lookup index.  Entries are found by a linear scan on the
+ * real chip's CAM; here each valid entry sits on a hash chain keyed by its
+ * page number in its own page size, so a lookup or tlbie probes at most
+ * four short chains instead of scanning all 4096 slots.
+ */
+#define XT_BUCKETS 1024
+
+static inline unsigned xt_sizeidx(unsigned shift)
+{
+    return (shift - 12) >> 2;   /* 12, 16, 20, 24 -> 0..3 */
+}
+
+static inline unsigned xt_bucket(uint64_t key)
+{
+    return (key ^ (key >> 10) ^ (key >> 20) ^ (key >> 30)) & (XT_BUCKETS - 1);
+}
+
+/* xenon_tlb_lock held, or the vCPU not running */
+void xenon_tlb_index_reset(CPUPPCState *env)
+{
+    for (int i = 0; i < ARRAY_SIZE(env->xenon_tlb); i++) {
+        env->xenon_tlb[i].valid = false;
+        env->xenon_tlb[i].next = env->xenon_tlb[i].prev = 0;
+        env->xenon_tlb[i].ea_state = 0;
+    }
+    memset(env->xenon_tlb_head, 0, sizeof(env->xenon_tlb_head));
+    memset(env->xenon_tlb_count, 0, sizeof(env->xenon_tlb_count));
+}
+
+/* Add a slot that has just been made valid (lock held). */
+void xenon_tlb_link(CPUPPCState *env, unsigned slot)
+{
+    unsigned shift = env->xenon_tlb[slot].shift;
+    unsigned k = xt_sizeidx(shift);
+    unsigned b = xt_bucket(env->xenon_tlb[slot].vpn >> (shift - 12));
+    uint16_t h = env->xenon_tlb_head[k][b];
+
+    env->xenon_tlb[slot].prev = 0;
+    env->xenon_tlb[slot].next = h;
+    if (h) {
+        env->xenon_tlb[h - 1].prev = slot + 1;
+    }
+    env->xenon_tlb_head[k][b] = slot + 1;
+    env->xenon_tlb_count[k]++;
+}
+
+/* Remove a valid slot from the index (lock held); it stays valid. */
+void xenon_tlb_unlink(CPUPPCState *env, unsigned slot)
+{
+    unsigned shift = env->xenon_tlb[slot].shift;
+    unsigned k = xt_sizeidx(shift);
+    uint16_t n = env->xenon_tlb[slot].next, p = env->xenon_tlb[slot].prev;
+
+    if (p) {
+        env->xenon_tlb[p - 1].next = n;
+    } else {
+        unsigned b = xt_bucket(env->xenon_tlb[slot].vpn >> (shift - 12));
+        env->xenon_tlb_head[k][b] = n;
+    }
+    if (n) {
+        env->xenon_tlb[n - 1].prev = p;
+    }
+    env->xenon_tlb[slot].next = env->xenon_tlb[slot].prev = 0;
+    env->xenon_tlb_count[k]--;
+}
+
+/* Lowest valid slot whose page covers 4K VPN vpn, or -1 (lock held). */
+static int xenon_tlb_find(CPUPPCState *env, uint64_t vpn)
+{
+    int best = -1;
+
+    for (unsigned k = 0; k < 4; k++) {
+        unsigned s = 4 * k;
+        uint64_t key = vpn >> s;
+
+        if (!env->xenon_tlb_count[k]) {
+            continue;
+        }
+        for (uint16_t i = env->xenon_tlb_head[k][xt_bucket(key)]; i;
+             i = env->xenon_tlb[i - 1].next) {
+            if ((env->xenon_tlb[i - 1].vpn >> s) == key &&
+                (best < 0 || i - 1 < best)) {
+                best = i - 1;
+            }
+        }
+    }
+    return best;
+}
+
+/*
+ * tlbie of one page: invalidate every entry covering 4K VPN page.  Returns
+ * how many were dropped; ea and shift describe the QEMU TLB range to flush
+ * (shift 0: nothing was ever loaded from them, 0xff: flush everything).
+ */
+int xenon_tlb_drop_page(CPUPPCState *env, uint64_t page, uint64_t *ea,
+                        unsigned *shift, int *nr)
+{
+    int dropped = 0;
+    int nrr = 0;
+
+    /*
+     * ea[]/shift[] (XENON_DROP_MAX): the distinct EA ranges the QEMU TLB
+     * may cache the dropped entries under; *nr = -1: flush everything
+     * (an entry used at several EAs, or too many).
+     */
+    qemu_spin_lock(&env->xenon_tlb_lock);
+    for (unsigned k = 0; k < 4; k++) {
+        unsigned s = 4 * k;
+        uint64_t key = page >> s;
+        uint16_t i, n;
+
+        if (!env->xenon_tlb_count[k]) {
+            continue;
+        }
+        for (i = env->xenon_tlb_head[k][xt_bucket(key)]; i; i = n) {
+            n = env->xenon_tlb[i - 1].next;
+            if ((env->xenon_tlb[i - 1].vpn >> s) != key) {
+                continue;
+            }
+            switch (env->xenon_tlb[i - 1].ea_state) {
+            case 1:
+                if (nrr >= 0) {
+                    uint64_t e = env->xenon_tlb[i - 1].ea;
+                    unsigned sh = env->xenon_tlb[i - 1].shift;
+                    int j;
+                    for (j = 0; j < nrr; j++) {
+                        if (ea[j] == e && shift[j] == sh) {
+                            break;
+                        }
+                    }
+                    if (j == nrr) {
+                        if (nrr < XENON_DROP_MAX) {
+                            ea[nrr] = e;
+                            shift[nrr] = sh;
+                            nrr++;
+                        } else {
+                            nrr = -1;
+                        }
+                    }
+                }
+                break;
+            case 2:
+                nrr = -1;
+                break;
+            }
+            xenon_tlb_unlink(env, i - 1);
+            env->xenon_tlb[i - 1].valid = false;
+            env->xenon_tlb[i - 1].ea_state = 0;
+            dropped++;
+        }
+    }
+    qemu_spin_unlock(&env->xenon_tlb_lock);
+    *nr = nrr;
+    return dropped;
+}
+
+static hwaddr xenon_tlb_lookup(CPUPPCState *env, ppc_slb_t *slb,
+                               target_ulong eaddr, ppc_hash_pte64_t *pte,
+                               unsigned *pshift, bool guest_visible)
+{
+    uint64_t vsid = (slb->vsid & SLB_VSID_VSID) >> SLB_VSID_SHIFT;
+    uint64_t vpn = (vsid << 16) | ((eaddr & ~SEGMENT_MASK_256M) >> 12);
+    int i;
+
+    qemu_spin_lock(&env->xenon_tlb_lock);
+    i = xenon_tlb_find(env, vpn);
+    if (i >= 0) {
+        pte->pte0 = env->xenon_tlb[i].pte0;
+        pte->pte1 = env->xenon_tlb[i].pte1;
+        *pshift = env->xenon_tlb[i].shift;
+        if (guest_visible) {
+            /*
+             * Remember which EA page the QEMU TLB will cache this entry
+             * under, so dropping it later flushes just that range.
+             */
+            uint64_t page = (uint64_t)eaddr &
+                            ~((1ULL << env->xenon_tlb[i].shift) - 1);
+            if (env->xenon_tlb[i].ea_state == 0) {
+                env->xenon_tlb[i].ea = page;
+                env->xenon_tlb[i].ea_state = 1;
+            } else if (env->xenon_tlb[i].ea != page) {
+                env->xenon_tlb[i].ea_state = 2;
+            }
+        }
+        qemu_spin_unlock(&env->xenon_tlb_lock);
+        qemu_log_mask(CPU_LOG_MMU, "xenon tlb: ea 0x%" PRIx64
+                      " vpn 0x%" PRIx64 " -> slot %d (vpn 0x%" PRIx64
+                      " shift %u)\n", (uint64_t)eaddr, vpn, i,
+                      env->xenon_tlb[i].vpn, env->xenon_tlb[i].shift);
+        return i;
+    }
+    qemu_spin_unlock(&env->xenon_tlb_lock);
+    if (!guest_visible && xenon_tlb_shadow_lookup(vpn, pte, pshift)) {
+        return 0;
+    }
+    /* The hardware latches the missing VA for the reload handler. */
+    env->xenon_last_miss_vpn = vpn;
+    return -1;
+}
+
 static bool ppc_hash64_use_vrma(CPUPPCState *env)
 {
     switch (env->mmu_model) {
@@ -1020,7 +1320,14 @@ bool ppc_hash64_xlate(PowerPCCPU *cpu, vaddr eaddr, MMUAccessType access_type,
         } else if (mmuidx_hv(mmu_idx) || !env->has_hv_mode) {
             /* In HV mode, add HRMOR if top EA bit is clear */
             if (!(eaddr >> 63)) {
-                raddr |= env->spr[SPR_HRMOR];
+                /*
+                 * Xenon: only HRMOR's security-engine region/key bits
+                 * (32-41) take part.  CB_B leaves HRMOR at 0x17A_0300_0000
+                 * and still enters CD at real EA 0x04000310 (RAM
+                 * 0x04000310), which a full OR would turn into 0x07000310.
+                 */
+                raddr |= env->spr[SPR_HRMOR] & (env->xenon ? 0x3FF00000000ULL :
+                                                0x0FFFFFFFFFFFFFFFULL);
             }
         } else if (ppc_hash64_use_vrma(env)) {
             /* Emulated VRMA mode */
@@ -1110,8 +1417,21 @@ bool ppc_hash64_xlate(PowerPCCPU *cpu, vaddr eaddr, MMUAccessType access_type,
         return false;
     }
 
-    /* 4. Locate the PTE in the hash table */
-    ptex = ppc_hash64_htab_lookup(cpu, slb, eaddr, &pte, &apshift);
+    /* 4. Locate the PTE in the hash table (or Xenon software TLB) */
+    /*
+     * Xenon: entries loaded through the TLB SPRs are always searched first;
+     * LPCR[TL] only decides whether a miss traps (software-managed) or
+     * walks the hashed page table.
+     */
+    ptex = -1;
+    if (env->xenon) {
+        ptex = xenon_tlb_lookup(env, slb, eaddr, &pte, &apshift,
+                                 guest_visible);
+    }
+    if (ptex == -1 &&
+        !(env->xenon && (env->spr[SPR_LPCR] & LPCR_XENON_TL))) {
+        ptex = ppc_hash64_htab_lookup(cpu, slb, eaddr, &pte, &apshift);
+    }
     if (ptex == -1) {
         if (!guest_visible) {
             return false;
@@ -1134,6 +1454,14 @@ bool ppc_hash64_xlate(PowerPCCPU *cpu, vaddr eaddr, MMUAccessType access_type,
     }
     qemu_log_mask(CPU_LOG_MMU,
                   "found PTE at index %08" HWADDR_PRIx "\n", ptex);
+    if (env->xenon && guest_visible && xenon_tlbwatch_page() >= 0 &&
+        ((eaddr & 0x0fffffff) >> 12) == (uint64_t)xenon_tlbwatch_page()) {
+        fprintf(stderr, "tlbwatch: cpu%d xlate %s ea %08" PRIx64 " -> pte1 %016"
+                PRIx64 " (slot %d)\n", cs->cpu_index,
+                access_type == MMU_INST_FETCH ? "IFETCH" :
+                access_type == MMU_DATA_STORE ? "STORE " : "LOAD  ",
+                (uint64_t)eaddr, pte.pte1, (int)ptex);
+    }
 
     /* 5. Check access permissions */
 
@@ -1257,6 +1585,32 @@ const PPCHash64Options ppc_hash64_opts_basic = {
         { .page_shift = 24, /* 16M */
           .slb_enc = 0x100,
           .enc = { { .page_shift = 24, .pte_enc = 0 } }
+        },
+    },
+};
+
+/*
+ * Xenon: large-page sizes come from HID6, not the SLB.  libxenon and XeLL
+ * use L=1/LP=00 segments with HID6 selecting 64K pages.
+ */
+const PPCHash64Options ppc_hash64_opts_xenon = {
+    .flags = PPC_HASH64_CI_LARGEPAGE,
+    .slb_size = 64,
+    .sps = {
+        {
+            .page_shift = 12, /* 4K */
+            .slb_enc = 0,
+            .enc = { { .page_shift = 12, .pte_enc = 0 } },
+        },
+        {
+            .page_shift = 16, /* 64K (L=1, LP=00 with HID6 = 64K) */
+            .slb_enc = SLB_VSID_L,
+            .enc = { { .page_shift = 16, .pte_enc = 0 } },
+        },
+        {
+            .page_shift = 16, /* 64K (L=1, LP=01) */
+            .slb_enc = SLB_VSID_64K,
+            .enc = { { .page_shift = 16, .pte_enc = 1 } },
         },
     },
 };

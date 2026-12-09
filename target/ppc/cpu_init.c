@@ -6109,6 +6109,129 @@ POWERPC_FAMILY(POWER5P)(ObjectClass *oc, const void *data)
     pcc->l1_icache_size = 0x10000;
 }
 
+/*
+ * Xbox 360 "Xenon": three PPE-style cores (2 SMT threads each) running in
+ * hypervisor mode at boot.  Modelled on the POWER5+ register set with
+ * hypervisor mode, HRMOR and the HV SPRs enabled.
+ */
+static void init_proc_xenon(CPUPPCState *env)
+{
+    init_proc_book3s_common(env);
+    register_sdr1_sprs(env);
+    register_book3s_dbg_sprs(env);
+    register_book3s_ids_sprs(env);
+    register_970_hid_sprs(env);
+    register_970_hior_sprs(env);
+    register_970_pmu_sup_sprs(env);
+    register_970_pmu_user_sprs(env);
+    register_power5p_common_sprs(env);
+    register_power5p_lpar_sprs(env);
+    register_power5p_ear_sprs(env);
+    register_power5p_tb_sprs(env);
+    register_rmor_sprs(env);
+
+    /*
+     * Xenon implementation SPRs used by the boot code and kernels.  They
+     * are plain storage for now.
+     */
+    static const struct { int num; const char *name; } xenon_sprs[] = {
+        { 0x380, "TSRL" }, { 0x381, "TSRR" }, { 0x399, "TSCR" },
+        { 0x39A, "TTR" }, { 0x3B2, "PpeTlbIndexHint" },
+        { 0x3B3, "PpeTlbIndex" }, { 0x3B4, "PpeTlbVpn" },
+        { 0x3B5, "PpeTlbRpn" }, { 0x3B7, "PpeTlbRmt" },
+        { 0x3B8, "DSR0" }, { 0x3B9, "DRMR0" }, { 0x3BA, "DCIDR0" },
+        { 0x3BB, "DRSR1" }, { 0x3BC, "DRMR1" }, { 0x3BD, "DCIDR1" },
+        { 0x3D0, "ISSR0" }, { 0x3D1, "IRMR0" }, { 0x3D2, "ICIDR0" },
+        { 0x3D3, "IRSR1" }, { 0x3D4, "IRMR1" }, { 0x3D5, "ICIDR1" },
+        { 0x3F4, "HID4" }, { 0x3F8, "BUSCSR" }, { 0x3F9, "HID6" },
+        { 0x3FA, "L2SR" }, { 0x3FE, "BPVR" },
+    };
+    for (int i = 0; i < ARRAY_SIZE(xenon_sprs); i++) {
+        if (env->spr_cb[xenon_sprs[i].num].name) {
+            continue;
+        }
+        /*
+         * HID6[LB] resets to 8 (large pages: 64K for LP=0, 16M for LP=1):
+         * the boot chain and hypervisor rely on it on every thread without
+         * setting it (inferred).
+         */
+        spr_register_hv(env, xenon_sprs[i].num, xenon_sprs[i].name,
+                        SPR_NOACCESS, SPR_NOACCESS,
+                        &spr_read_generic, &spr_write_generic,
+                        &spr_read_generic, &spr_write_generic,
+                        xenon_sprs[i].num == 0x3F9 ? 8ULL << 44 : 0);
+    }
+#ifdef CONFIG_TCG
+    env->spr_cb[SPR_CTRL].oea_write = &spr_write_xenon_CTRL;
+    env->spr_cb[SPR_HRMOR].hea_write = &spr_write_xenon_hrmor;
+    env->spr_cb[SPR_CTRL].hea_write = &spr_write_xenon_CTRL;
+    env->spr_cb[0x3B4].oea_write = &spr_write_xenon_tlbvpn;  /* PpeTlbVpn */
+    env->spr_cb[0x3B4].hea_write = &spr_write_xenon_tlbvpn;
+    env->spr_cb[0x3B2].oea_read = &spr_read_xenon_tlbhint;   /* IndexHint */
+    env->spr_cb[0x3B2].hea_read = &spr_read_xenon_tlbhint;
+#endif
+    env->xenon = true;
+
+    env->dcache_line_size = 128;
+    env->icache_line_size = 128;
+
+    init_excp_970(env);
+    ppc970_irq_init(env_archcpu(env));
+}
+
+POWERPC_FAMILY(XENON)(ObjectClass *oc, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(oc);
+    PowerPCCPUClass *pcc = POWERPC_CPU_CLASS(oc);
+
+    dc->desc = "Xbox 360 Xenon";
+    pcc->init_proc = init_proc_xenon;
+    pcc->check_pow = check_pow_970;
+    pcc->check_attn = check_attn_hid0;
+    pcc->insns_flags = PPC_INSNS_BASE | PPC_STRING | PPC_MFTB |
+                       PPC_FLOAT | PPC_FLOAT_FSEL | PPC_FLOAT_FRES |
+                       PPC_FLOAT_FSQRT | PPC_FLOAT_FRSQRTE |
+                       PPC_FLOAT_STFIWX | PPC_FLOAT_EXT |
+                       PPC_CACHE | PPC_CACHE_ICBI | PPC_CACHE_DCBZ |
+                       PPC_MEM_SYNC | PPC_MEM_EIEIO |
+                       PPC_MEM_TLBIE | PPC_MEM_TLBSYNC |
+                       PPC_64B | PPC_64H | PPC_ALTIVEC |
+                       PPC_SEGMENT_64B | PPC_SLBI | PPC_POPCNTB;
+    pcc->insns_flags2 = PPC2_FP_CVT_S64 | PPC2_MEM_LWSYNC |
+                        PPC2_DBRX;   /* ldbrx/stdbrx (used by the 360 kernel) */
+    pcc->msr_mask = (1ull << MSR_SF) |
+                    (1ull << MSR_HV) |
+                    (1ull << MSR_VR) |
+                    (1ull << MSR_POW) |
+                    (1ull << MSR_EE) |
+                    (1ull << MSR_PR) |
+                    (1ull << MSR_FP) |
+                    (1ull << MSR_ME) |
+                    (1ull << MSR_FE0) |
+                    (1ull << MSR_SE) |
+                    (1ull << MSR_DE) |
+                    (1ull << MSR_FE1) |
+                    (1ull << MSR_IR) |
+                    (1ull << MSR_DR) |
+                    (1ull << MSR_PMM) |
+                    (1ull << MSR_RI);
+    pcc->lpcr_mask = LPCR_RMLS | LPCR_ILE | LPCR_LPES0 | LPCR_LPES1 |
+        LPCR_RMI | LPCR_HDICE | LPCR_XENON_TL;
+    pcc->mmu_model = POWERPC_MMU_2_03;
+#if !defined(CONFIG_USER_ONLY)
+    pcc->hash64_opts = &ppc_hash64_opts_xenon;
+    pcc->lrg_decr_bits = 32;
+#endif
+    pcc->excp_model = POWERPC_EXCP_970;
+    pcc->bus_model = PPC_FLAGS_INPUT_970;
+    pcc->bfd_mach = bfd_mach_ppc64;
+    pcc->flags = POWERPC_FLAG_VRE | POWERPC_FLAG_SE |
+                 POWERPC_FLAG_BE | POWERPC_FLAG_PMM |
+                 POWERPC_FLAG_BUS_CLK;
+    pcc->l1_dcache_size = 0x8000;
+    pcc->l1_icache_size = 0x8000;
+}
+
 static void init_proc_POWER7(CPUPPCState *env)
 {
     /* Common Registers */

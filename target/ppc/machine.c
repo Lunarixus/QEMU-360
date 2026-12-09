@@ -4,6 +4,7 @@
 #include "system/tcg.h"
 #include "helper_regs.h"
 #include "mmu-hash64.h"
+#include "hw/ppc/ppc.h"
 #include "migration/cpu.h"
 #include "migration/qemu-file-types.h"
 #include "qapi/error.h"
@@ -731,6 +732,85 @@ static const VMStateDescription vmstate_bhrb = {
 };
 #endif
 
+#if defined(TARGET_PPC64)
+/*
+ * Xbox 360 Xenon: software TLB, timebase offsets (the
+ * spapr machine saves those for pseries; nothing does for other boards)
+ * and the hypervisor decrementer.  The TLB hash index is rebuilt; the
+ * "used at EA" tracking restarts empty with the QEMU TLB.
+ */
+static bool xenon_needed(void *opaque)
+{
+    PowerPCCPU *cpu = opaque;
+    return cpu->env.xenon;
+}
+
+static int xenon_pre_save(void *opaque)
+{
+    PowerPCCPU *cpu = opaque;
+    CPUPPCState *env = &cpu->env;
+
+    if (env->tb_env) {
+        env->xenon_mig_tb_offset = env->tb_env->tb_offset;
+        env->xenon_mig_atb_offset = env->tb_env->atb_offset;
+        env->xenon_mig_have_hdec = env->tb_env->hdecr_timer != NULL;
+        if (env->xenon_mig_have_hdec) {
+            env->xenon_mig_hdec = cpu_ppc_load_hdecr(env);
+        }
+    }
+    return 0;
+}
+
+static int xenon_post_load(void *opaque, int version_id)
+{
+    PowerPCCPU *cpu = opaque;
+    CPUPPCState *env = &cpu->env;
+
+    if (env->tb_env) {
+        env->tb_env->tb_offset = env->xenon_mig_tb_offset;
+        env->tb_env->atb_offset = env->xenon_mig_atb_offset;
+        if (env->xenon_mig_have_hdec && env->tb_env->hdecr_timer) {
+            cpu_ppc_store_hdecr(env, env->xenon_mig_hdec);
+        }
+    }
+    memset(env->xenon_tlb_head, 0, sizeof(env->xenon_tlb_head));
+    memset(env->xenon_tlb_count, 0, sizeof(env->xenon_tlb_count));
+    for (unsigned i = 0; i < ARRAY_SIZE(env->xenon_tlb); i++) {
+        env->xenon_tlb[i].next = env->xenon_tlb[i].prev = 0;
+        env->xenon_tlb[i].ea_state = 0;
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(env->xenon_tlb); i++) {
+        if (env->xenon_tlb[i].valid) {
+            xenon_tlb_link(env, i);
+        }
+    }
+    env->xenon_rflush_n = 0;
+    env->tlb_need_flush = 0;
+    return 0;
+}
+
+static const VMStateDescription vmstate_xenon = {
+    .name = "cpu/xenon",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = xenon_needed,
+    .pre_save = xenon_pre_save,
+    .post_load = xenon_post_load,
+    .fields = (const VMStateField[]) {
+        /* host layout: snapshots are for this build on this machine */
+        VMSTATE_BUFFER_UNSAFE(env.xenon_tlb, PowerPCCPU, 0,
+                              sizeof(((CPUPPCState *)0)->xenon_tlb)),
+        VMSTATE_UINT32(env.xenon_tlb_rr, PowerPCCPU),
+        VMSTATE_UINT64(env.xenon_last_miss_vpn, PowerPCCPU),
+        VMSTATE_INT64(env.xenon_mig_tb_offset, PowerPCCPU),
+        VMSTATE_INT64(env.xenon_mig_atb_offset, PowerPCCPU),
+        VMSTATE_UINT64(env.xenon_mig_hdec, PowerPCCPU),
+        VMSTATE_BOOL(env.xenon_mig_have_hdec, PowerPCCPU),
+        VMSTATE_END_OF_LIST()
+    },
+};
+#endif
+
 const VMStateDescription vmstate_ppc_cpu = {
     .name = "cpu",
     .version_id = 5,
@@ -771,6 +851,7 @@ const VMStateDescription vmstate_ppc_cpu = {
         &vmstate_tm,
         &vmstate_slb,
         &vmstate_bhrb,
+        &vmstate_xenon,
 #endif /* TARGET_PPC64 */
         &vmstate_tlb6xx,
         &vmstate_tlbemb,

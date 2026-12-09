@@ -661,6 +661,7 @@ FIELD(MSR, SIBRCA, MSR_SIBRCA7, 8)
 #define LPCR_MER          PPC_BIT(52)
 #define LPCR_GTSE         PPC_BIT(53) /* Guest Translation Shootdown */
 #define LPCR_TC           PPC_BIT(54)
+#define LPCR_XENON_TL     PPC_BIT(53) /* Xenon: software TLB reload */
 #define LPCR_HEIC         PPC_BIT(59) /* HV Extern Interrupt Control */
 #define LPCR_LPES0        PPC_BIT(60)
 #define LPCR_LPES1        PPC_BIT(61)
@@ -1322,6 +1323,34 @@ struct CPUArchState {
     /* MMU context, only relevant for full system emulation */
 #if defined(TARGET_PPC64)
     ppc_slb_t slb[MAX_SLB_ENTRIES]; /* PowerPC 64 SLB area */
+    /* Xbox 360 Xenon software-managed TLB (LPCR[TL] = 1) */
+    bool xenon;
+    struct {
+        uint64_t vpn;       /* virtual page number, 4K units */
+        uint64_t pte0, pte1;
+        uint64_t ea;        /* EA page this entry was used for (ea_state 1) */
+        uint16_t next, prev;    /* hash chain links, slot + 1 (0 = none) */
+        uint8_t shift;
+        bool valid;
+        uint8_t ea_state;   /* 0 never used, 1 used at .ea, 2 several EAs */
+    } xenon_tlb[4096];
+    /*
+     * Lookup index over the valid entries: one hash table per page size
+     * (4K/64K/1M/16M), chains of slot + 1.  Guarded by xenon_tlb_lock,
+     * since tlbie also drops entries from other threads' TLBs.
+     */
+    uint16_t xenon_tlb_head[4][1024];
+    uint32_t xenon_tlb_count[4];
+    QemuSpin xenon_tlb_lock;
+    uint32_t xenon_tlb_rr;
+    uint64_t xenon_last_miss_vpn;
+    /* migration scratch (vmstate_xenon): timebase offsets, HDEC */
+    int64_t xenon_mig_tb_offset, xenon_mig_atb_offset;
+    uint64_t xenon_mig_hdec;
+    bool xenon_mig_have_hdec;
+    int64_t xenon_pause_last;   /* host ns of the last low-priority hint */
+    uint32_t xenon_pause_streak;
+    int64_t xenon_pause_start;  /* host ticks when the current streak began */
     struct CPUBreakpoint *ciabr_breakpoint;
     struct CPUWatchpoint *dawr_watchpoint[2];
 #endif
@@ -1342,8 +1371,17 @@ struct CPUArchState {
     bool kvm_sw_tlb; /* non-zero if KVM SW TLB API is active */
 #endif /* CONFIG_KVM */
     uint32_t tlb_need_flush; /* Delayed flush needed */
+    /* XENON_RFLUSH_N page ranges to flush on all CPUs */
+    struct {
+        uint64_t ea;
+        uint8_t shift;
+    } xenon_rflush[16];
+    uint32_t xenon_rflush_n;
 #define TLB_NEED_LOCAL_FLUSH   0x1
 #define TLB_NEED_GLOBAL_FLUSH  0x2
+/* Xenon: xenon_rflush[] holds page ranges to flush on all CPUs (synced) */
+#define TLB_NEED_GLOBAL_RANGES 0x4
+#define XENON_RFLUSH_N 16
 #endif
 
     /* Other registers */
@@ -3125,5 +3163,18 @@ static inline int check_attn_none(CPUPPCState *env)
                                                                             \
     static void glue(glue(ppc_, _name), _cpu_family_class_init)
 
+
+#ifndef CONFIG_USER_ONLY
+/* Set by the xbox360 machine; called with the BQL held on CTRL writes. */
+extern void (*ppc_xenon_ctrl_hook)(PowerPCCPU *cpu, target_ulong val);
+extern void (*ppc_xenon_hrmor_hook)(PowerPCCPU *cpu, target_ulong val);
+
+/* Xenon run-time tunables, also set by the xbox360 machine's X360_CTL */
+extern int64_t xenon_idle_budget_ns;
+extern int64_t xenon_spin_ns;
+extern int xenon_pauselog_on;
+extern int xenon_idle_nanosleep;
+extern int xenon_tlbie_global_always;
+#endif
 
 #endif /* PPC_CPU_H */

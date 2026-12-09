@@ -383,13 +383,334 @@ void HELPER(store_sr)(CPUPPCState *env, target_ulong srnum, target_ulong value)
 }
 
 /* TLB management */
+#if defined(TARGET_PPC64)
+static void xenon_tlb_clear(CPUPPCState *env)
+{
+    if (env->xenon) {
+        qemu_spin_lock(&env->xenon_tlb_lock);
+        xenon_tlb_index_reset(env);
+        qemu_spin_unlock(&env->xenon_tlb_lock);
+        tlb_flush(env_cpu(env));
+    }
+}
+
+/*
+ * Flush this vCPU's QEMU TLB for a dropped software-TLB entry: just the
+ * page it was used at (shift 0: never used, nothing cached; 0xff: used at
+ * several EAs, flush everything).
+ */
+static void xenon_flush_range(CPUState *cs, uint64_t ea, unsigned shift)
+{
+    if (shift == 0) {
+        return;
+    }
+    if (shift == 0xff) {
+        tlb_flush(cs);
+    } else if (shift == TARGET_PAGE_BITS) {
+        tlb_flush_page(cs, ea);
+    } else {
+        tlb_flush_range_by_mmuidx(cs, ea, 1ULL << shift,
+                                  (1 << NB_MMU_MODES) - 1, TARGET_LONG_BITS);
+    }
+}
+
+/*
+ * Commit a software TLB entry.  Register layout as used by libxenon:
+ *   PpeTlbIndex  bits 37..47 = LVPN (low 11 bits of the 4K VPN),
+ *                bits 0..9   = slot (from PpeTlbIndexHint)
+ *   PpeTlbRpn    = PTE dword 1 (ARPN | LP | R C W I M G N PP)
+ *   PpeTlbVpn    = PTE dword 0 (AVPN << 7 | L | H | V)
+ */
+void HELPER(xenon_tlb_vpn_write)(CPUPPCState *env, target_ulong vpnreg)
+{
+    uint64_t index = env->spr[0x3B3];
+    uint64_t rpn = env->spr[0x3B5];
+    unsigned slot = index & 0xfff;
+    uint64_t lvpn = (index >> 37) & 0x7ff;
+    uint8_t shift = 12;
+
+    if (vpnreg & HPTE64_V_LARGE) {
+        unsigned lb = (env->spr[0x3F9] >> 44) & 0xf;   /* HID6[LB] */
+        unsigned sel = (rpn & 0x1000) ? (lb & 3) : (lb >> 2) & 3;
+        static const uint8_t sizes[4] = { 24, 20, 16, 16 };
+        shift = sizes[sel];
+    }
+    uint64_t old_ea = 0;
+    unsigned old_shift = 0;
+
+    qemu_spin_lock(&env->xenon_tlb_lock);
+    if (env->xenon_tlb[slot].valid) {
+        xenon_tlb_unlink(env, slot);
+        env->xenon_tlb[slot].valid = false;
+        if (env->xenon_tlb[slot].ea_state == 1) {
+            old_ea = env->xenon_tlb[slot].ea;
+            old_shift = env->xenon_tlb[slot].shift;
+        } else if (env->xenon_tlb[slot].ea_state == 2) {
+            old_shift = 0xff;
+        }
+        env->xenon_tlb[slot].ea_state = 0;
+    }
+    /*
+     * libxenon's ISI handler leaves LVPN as 0; real hardware takes the low
+     * VPN bits from the address that missed.  Do the same when the entry
+     * being loaded covers that address.
+     */
+    /*
+     * Slot (12 bits) = class << 4 | way, with a hashed class:
+     *   class = ((VA >> pageshift) ^ (VA >> 24) << 4) & 0xff
+     * where VA includes the VSID.  Fits every user seen: CB_B puts EA
+     * 0x03000000 / 0x04000000 in slots 0x308 / 0x408, CD puts 0x10000 /
+     * 0x280000 in 0x14 / 0x284, the hypervisor puts VPN 0xa1f7f (64K) in
+     * 0xe70 and VPN 0x3fcff (4K) in 0xf0,
+     * libxenon uses the hint's slot and leaves LVPN 0.  LVPN (4K units) may
+     * add VA bits 12-22.  Inferred from those users, not documented.
+     */
+    {
+        /* page index low 8 bits = class ^ (VA bits 24-27) << 4 */
+        uint64_t avpn = vpnreg >> 7;            /* VA >> 23 */
+        unsigned low8 = ((slot >> 4) ^ (((avpn >> 1) & 0xf) << 4)) & 0xff;
+        if (shift == 12) {
+            lvpn |= low8;                       /* VA bits 12-19 */
+        } else {
+            lvpn |= (low8 & 0x7f) << 4;         /* VA bits 16-22 */
+        }
+    }
+    env->xenon_tlb[slot].vpn = ((vpnreg >> 7) << 11) | lvpn;
+    qemu_log_mask(CPU_LOG_MMU, "xenon tlbwr: index 0x%" PRIx64 " vpnreg 0x%"
+                  PRIx64 " rpn 0x%" PRIx64 " -> slot 0x%x vpn 0x%" PRIx64
+                  " shift %u (last miss vpn 0x%" PRIx64 ")\n", index,
+                  (uint64_t)vpnreg, rpn, slot, env->xenon_tlb[slot].vpn,
+                  shift, env->xenon_last_miss_vpn);
+    if (xenon_tlbwatch_page() >= 0) {
+        unsigned s = shift - 12;
+        if (((env->xenon_tlb[slot].vpn & 0xffff) >> s) ==
+            ((uint64_t)xenon_tlbwatch_page() >> s)) {
+            fprintf(stderr, "tlbwatch: cpu%d tlbwr slot 0x%x vpn %" PRIx64
+                    " shift %u rpn %016" PRIx64 " valid %d\n",
+                    env_cpu(env)->cpu_index, slot, env->xenon_tlb[slot].vpn,
+                    shift, rpn, (int)(vpnreg & HPTE64_V_VALID));
+        }
+    }
+    env->xenon_tlb[slot].pte0 = vpnreg;
+    env->xenon_tlb[slot].pte1 = rpn | HPTE64_R_R | HPTE64_R_C;
+    env->xenon_tlb[slot].shift = shift;
+    env->xenon_tlb[slot].valid = vpnreg & HPTE64_V_VALID;
+    if (env->xenon_tlb[slot].valid) {
+        xenon_tlb_link(env, slot);
+    }
+    qemu_spin_unlock(&env->xenon_tlb_lock);
+    xenon_flush_range(env_cpu(env), old_ea, old_shift);
+    xenon_tlb_shadow_add(env->xenon_tlb[slot].vpn, shift, vpnreg,
+                         env->xenon_tlb[slot].pte1);
+}
+
+/*
+ * Another CPU's entry for ea (1 << shift bytes; 0xff: used at several EAs)
+ * was dropped: flush it on every CPU at the next global sync point
+ * (check_tlb_flush), or everything if the queue is full.
+ * X360_RFLUSH_FULL=1: the old full flush.
+ */
+static void xenon_queue_remote_flush(CPUPPCState *env, uint64_t ea,
+                                     unsigned shift)
+{
+    static int full = -1;
+    if (full < 0) {
+        full = getenv("X360_RFLUSH_FULL") != NULL;
+    }
+    if (full || shift == 0xff || shift > 30) {
+        env->tlb_need_flush |= TLB_NEED_GLOBAL_FLUSH;
+        return;
+    }
+    ea &= ~((1ULL << shift) - 1);
+    for (uint32_t i = 0; i < env->xenon_rflush_n; i++) {
+        if (env->xenon_rflush[i].ea == ea &&
+            env->xenon_rflush[i].shift == shift) {
+            env->tlb_need_flush |= TLB_NEED_GLOBAL_RANGES;
+            return;
+        }
+    }
+    if (env->xenon_rflush_n >= XENON_RFLUSH_N) {
+        env->tlb_need_flush |= TLB_NEED_GLOBAL_FLUSH;
+        return;
+    }
+    env->xenon_rflush[env->xenon_rflush_n].ea = ea;
+    env->xenon_rflush[env->xenon_rflush_n].shift = shift;
+    env->xenon_rflush_n++;
+    env->tlb_need_flush |= TLB_NEED_GLOBAL_RANGES;
+}
+
+/*
+ * After a Xenon tlbie: the global flush the generic code always requests,
+ * only when the software TLB is off (with LPCR[TL] helper_tlbie already
+ * dropped the page everywhere and queued the other threads' QEMU TLB
+ * ranges).  X360_TLBIE_GLOBAL=1 always requests it.
+ */
+int xenon_tlbie_global_always = -1;     /* also X360_CTL tlbieglobal=0|1 */
+
+void HELPER(xenon_tlbie_global)(CPUPPCState *env)
+{
+    int always = qatomic_read(&xenon_tlbie_global_always);
+    if (always < 0) {
+        always = getenv("X360_TLBIE_GLOBAL") != NULL;
+        qatomic_set(&xenon_tlbie_global_always, always);
+    }
+    if (always || !(env->spr[SPR_LPCR] & LPCR_XENON_TL)) {
+        env->tlb_need_flush |= TLB_NEED_GLOBAL_FLUSH;
+    }
+}
+
+/* Index hint for the last miss: its LVPN and a free way in its class. */
+target_ulong HELPER(xenon_tlb_index_hint)(CPUPPCState *env)
+{
+    /*
+     * The miss handler computes the class itself (from the page size it
+     * finds in its page table) and takes only the way from the hint, so
+     * offer a way that is free in the class of both candidate sizes: 4K
+     * (class = (vpn ^ (vpn >> 12) << 4) & 0xff) and 64K (vpn >> 4 ...).
+     * A way free only in the 64K class can make the hypervisor evict a
+     * live 4K entry, and two pages in the same class then replace each
+     * other forever.
+     */
+    uint64_t vpn = env->xenon_last_miss_vpn;
+    unsigned c4 = (vpn ^ ((vpn >> 12) << 4)) & 0xff;
+    unsigned c64 = ((vpn >> 4) ^ ((vpn >> 12) << 4)) & 0xff;
+    unsigned slot, w;
+
+    for (w = 0; w < 16; w++) {
+        if (!env->xenon_tlb[(c4 << 4) | w].valid &&
+            !env->xenon_tlb[(c64 << 4) | w].valid) {
+            goto out;
+        }
+    }
+    for (w = 0; w < 16; w++) {
+        if (!env->xenon_tlb[(c4 << 4) | w].valid) {
+            goto out;
+        }
+    }
+    for (w = 0; w < 16; w++) {
+        if (!env->xenon_tlb[(c64 << 4) | w].valid) {
+            goto out;
+        }
+    }
+    w = env->xenon_tlb_rr++ & 0xf;
+out:
+    slot = (c64 << 4) | w;
+    return ((vpn & 0x7ff) << 37) | slot;
+}
+#endif
+
 void HELPER(tlbia)(CPUPPCState *env)
 {
+#if defined(TARGET_PPC64)
+    xenon_tlb_clear(env);
+#endif
     ppc_tlb_invalidate_all(env);
 }
 
 void HELPER(tlbie)(CPUPPCState *env, target_ulong addr)
 {
+#if defined(TARGET_PPC64)
+    /*
+     * Xenon: drop only entries covering this page.  CD starts with
+     * "tlbiel 0x03000000" and still relies on the entry CB_B loaded for
+     * 0x04000000, so a full flush here breaks the boot chain.
+     */
+    if (env->xenon) {
+        /*
+         * RB: the kernel passes the plain effective address of the page
+         * (e.g. 0x3a030000); the VSID of its segment, from this thread's
+         * SLB, completes it into the VPN the entries are tagged with.  (The
+         * hypervisor issues these in real mode; the SLB still holds the
+         * kernel's segments.)  Without an SLB entry, or with bits above 32
+         * set (an operand that already carries the VSID), RB is the VPN.
+         * The software TLB is modelled per hardware thread, but an entry
+         * must not outlive its PTE on any of them: a stale entry on another
+         * thread lets a later access skip the page fault that would have
+         * made the PTE valid.  So drop the page from every thread's TLB;
+         * the other threads' QEMU TLBs are flushed through the global-flush
+         * request at the next context synchronisation.
+         */
+        uint64_t page = (addr & 0x0FFFFFFFFFFFFFFFULL) >> 12;
+        CPUState *cs;
+
+        if (addr & 0x800) {
+            /*
+             * Congruence-class form (RB bit 0x800): drop all ways of class
+             * (RB >> 12) & 0xff.  The hypervisor flushes the whole TLB by
+             * issuing this for all 256 classes.  Slots are class << 4 | way.
+             */
+            unsigned cls = (addr >> 12) & 0xff;
+
+            CPU_FOREACH(cs) {
+                CPUPPCState *e = cpu_env(cs);
+                bool hit = false;
+
+                if (!e->xenon) {
+                    continue;
+                }
+                qemu_spin_lock(&e->xenon_tlb_lock);
+                for (int i = cls << 4; i < (cls << 4) + 16; i++) {
+                    if (e->xenon_tlb[i].valid) {
+                        xenon_tlb_unlink(e, i);
+                        e->xenon_tlb[i].valid = false;
+                        hit |= e->xenon_tlb[i].ea_state != 0;
+                        e->xenon_tlb[i].ea_state = 0;
+                    }
+                }
+                qemu_spin_unlock(&e->xenon_tlb_lock);
+                if (hit) {
+                    if (e == env) {
+                        tlb_flush(env_cpu(env));
+                    } else {
+                        env->tlb_need_flush |= TLB_NEED_GLOBAL_FLUSH;
+                    }
+                }
+            }
+            return;
+        }
+        if (!(addr >> 32)) {
+            xenon_ea_to_vpn(env_archcpu(env), addr, &page);
+        }
+        bool watch = xenon_tlbwatch_page() >= 0 &&
+                     (page & 0xffff) == (uint64_t)xenon_tlbwatch_page();
+
+        CPU_FOREACH(cs) {
+            CPUPPCState *e = cpu_env(cs);
+            uint64_t eas[XENON_DROP_MAX];
+            unsigned shifts[XENON_DROP_MAX];
+            int nr;
+            bool hit;
+
+            if (!e->xenon) {
+                continue;
+            }
+            hit = xenon_tlb_drop_page(e, page, eas, shifts, &nr) > 0;
+            if (watch) {
+                fprintf(stderr, "tlbwatch: cpu%d tlbie %08" PRIx64
+                        " vpn %" PRIx64 " -> cpu%d %s\n",
+                        env_cpu(env)->cpu_index, (uint64_t)addr, page,
+                        cs->cpu_index, hit ? "dropped" : "no entry");
+            }
+            for (int j = nr < 0 ? -1 : 0; j < (nr < 0 ? 0 : nr); j++) {
+                uint64_t ea = j < 0 ? 0 : eas[j];
+                unsigned fshift = j < 0 ? 0xff : shifts[j];
+                if (e == env) {
+                    xenon_flush_range(env_cpu(env), ea, fshift);
+                } else {
+                    xenon_queue_remote_flush(env, ea, fshift);
+                }
+            }
+        }
+        /*
+         * With LPCR[TL] set every QEMU TLB entry comes from the software
+         * TLB, so the flushes above are complete; the generic path would
+         * add a full local flush at the next context synchronisation.
+         */
+        if (env->spr[SPR_LPCR] & LPCR_XENON_TL) {
+            return;
+        }
+    }
+#endif
     ppc_tlb_invalidate_one(env, addr);
 }
 

@@ -172,6 +172,7 @@ struct DisasContext {
     uint32_t opcode;
     /* Routine used to access memory */
     bool pr, hv, dr, le_mode;
+    bool xenon;        /* update forms keep the full 64-bit EA in RA */
     bool lazy_tlb_flush;
     bool need_access_type;
     int mem_idx;
@@ -518,6 +519,34 @@ static void spr_write_CTRL_ST(DisasContext *ctx, int sprn, int gprn)
     tcg_gen_shli_tl(t1, t0, 8); /* Duplicate the bit in TS */
     tcg_gen_or_tl(t1, t1, t0);
     gen_store_spr(sprn, t1);
+}
+
+void spr_write_xenon_CTRL(DisasContext *ctx, int sprn, int gprn)
+{
+    if (!gen_serialize(ctx)) {
+        return;
+    }
+    gen_helper_xenon_ctrl_write(tcg_env, cpu_gpr[gprn]);
+    spr_store_dump_spr(sprn);
+    ctx->base.is_jmp = DISAS_EXIT_UPDATE;
+}
+
+void spr_write_xenon_hrmor(DisasContext *ctx, int sprn, int gprn)
+{
+    gen_helper_xenon_hrmor_write(tcg_env, cpu_gpr[gprn]);
+    ctx->base.is_jmp = DISAS_EXIT_UPDATE;
+}
+
+void spr_write_xenon_tlbvpn(DisasContext *ctx, int sprn, int gprn)
+{
+    gen_store_spr(sprn, cpu_gpr[gprn]);
+    gen_helper_xenon_tlb_vpn_write(tcg_env, cpu_gpr[gprn]);
+    ctx->base.is_jmp = DISAS_EXIT_UPDATE;
+}
+
+void spr_read_xenon_tlbhint(DisasContext *ctx, int gprn, int sprn)
+{
+    gen_helper_xenon_tlb_index_hint(cpu_gpr[gprn], tcg_env);
 }
 
 void spr_write_CTRL(DisasContext *ctx, int sprn, int gprn)
@@ -5005,6 +5034,7 @@ static void ppc_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     ctx->hv = (hflags >> HFLAGS_HV) & 1;
     ctx->insns_flags = env->insns_flags;
     ctx->insns_flags2 = env->insns_flags2;
+    ctx->xenon = env->xenon;
     ctx->access_type = -1;
     ctx->need_access_type = !mmu_is_64bit(env->mmu_model);
     ctx->le_mode = (hflags >> HFLAGS_LE) & 1;

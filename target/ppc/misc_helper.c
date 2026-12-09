@@ -18,12 +18,14 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/idle-wait.h"
 #include "qemu/log.h"
 #include "cpu.h"
 #include "exec/cputlb.h"
 #include "exec/helper-proto.h"
 #include "qemu/error-report.h"
 #include "qemu/main-loop.h"
+#include "qemu/timer.h"
 #include "mmu-book3s-v3.h"
 #include "hw/ppc/ppc.h"
 
@@ -57,6 +59,251 @@ void HELPER(spr_core_write_generic)(CPUPPCState *env, uint32_t sprn,
     THREAD_SIBLING_FOREACH(cs, ccs) {
         CPUPPCState *cenv = &POWERPC_CPU(ccs)->env;
         cenv->spr[sprn] = val;
+    }
+}
+
+#if defined(TARGET_PPC64)
+/*
+ * Xenon low-priority hint (or r1,r1,r1 / or r31,r31,r31 / or r6,r6,r6).
+ * The kernel idle loop and spin-waits run these every iteration.  On the
+ * real chip the thread just gives its issue slots to its sibling; here a
+ * vCPU that keeps issuing them back to back (a tight spin, not occasional
+ * use) sleeps in short slices until an interrupt or kick arrives or the
+ * slice budget runs out, so idle vCPUs stop burning host cores the busy
+ * ones and the GPU threads need.  X360_IDLE_US sets the budget per hint
+ * (default 50; 0 = never sleep).
+ */
+int64_t xenon_idle_budget_ns = -1;   /* also set by X360_CTL idle_us= */
+
+/*
+ * Spin before sleeping: a streak of hints shorter than this never sleeps.
+ * Kernel spinlocks spin with a hint per iteration and are usually released
+ * within a few microseconds; sleeping there would turn each hand-over into
+ * tens of microseconds and the lock into a convoy across the vCPUs.  Idle
+ * loops spin for this long once, then sleep.  X360_SPIN_US (default 30;
+ * also X360_CTL spin_us=).
+ */
+int64_t xenon_spin_ns = -1;
+
+/*
+ * Cheap timestamp for the hint bookkeeping, which runs on every priority
+ * hint: on arm64 hosts read the virtual counter directly instead of
+ * get_clock().
+ */
+static inline int64_t xenon_ticks(void)
+{
+#ifdef __aarch64__
+    uint64_t v;
+    asm volatile("mrs %0, cntvct_el0" : "=r"(v));
+    return (int64_t)v;
+#else
+    return get_clock();
+#endif
+}
+
+static int64_t xenon_ticks_per_us(void)
+{
+#ifdef __aarch64__
+    static int64_t f;
+    if (!f) {
+        uint64_t hz;
+        asm volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+        f = MAX((int64_t)(hz / 1000000), 1);
+    }
+    return f;
+#else
+    return 1000;
+#endif
+}
+
+/*
+ * X360_PAUSELOG=1: per vCPU, where (guest PC and LR) it sleeps on priority
+ * hints, weighted by time slept; each vCPU prints its top entries about
+ * every 5 s.  Only the owning thread touches its table.
+ */
+int xenon_pauselog_on = -1;            /* also X360_CTL pauselog=1|0 */
+static int xenon_pauselog(void)
+{
+    if (unlikely(xenon_pauselog_on < 0)) {
+        xenon_pauselog_on = getenv("X360_PAUSELOG") != NULL;
+    }
+    return xenon_pauselog_on;
+}
+
+typedef struct PauseEnt {
+    uint64_t pc, lr;
+    int64_t ticks;
+} PauseEnt;
+
+static void pause_log(CPUPPCState *env, int64_t ticks, int64_t tpu)
+{
+    enum { N = 256 };
+    static __thread PauseEnt tab[N];
+    static __thread int64_t last, total;
+    uint64_t pc = env->nip, lr = env->lr;
+    unsigned h = (unsigned)((pc >> 2) * 0x9e3779b1u) % N;
+
+    for (unsigned i = 0; i < N; i++, h = (h + 1) % N) {
+        if (!tab[h].ticks || (tab[h].pc == pc && tab[h].lr == lr)) {
+            tab[h].pc = pc;
+            tab[h].lr = lr;
+            tab[h].ticks += ticks;
+            break;
+        }
+    }
+    total += ticks;
+    int64_t now = xenon_ticks();
+    if (!last) {
+        last = now;
+    }
+    if (now - last < 5000000 * tpu) {
+        return;
+    }
+    fprintf(stderr, "pause cpu%d: slept %.0f%% of %.1f s:",
+            env_cpu(env)->cpu_index, 100.0 * total / (now - last),
+            (now - last) / 1e6 / tpu);
+    for (int k = 0; k < 5; k++) {
+        int best = -1;
+        for (int i = 0; i < N; i++) {
+            if (tab[i].ticks > 0 &&
+                (best < 0 || tab[i].ticks > tab[best].ticks)) {
+                best = i;
+            }
+        }
+        if (best < 0) {
+            break;
+        }
+        fprintf(stderr, " %08" PRIx64 "/lr %08" PRIx64 " %.0f%%",
+                tab[best].pc, tab[best].lr, 100.0 * tab[best].ticks / total);
+        tab[best].ticks = -1;
+    }
+    fprintf(stderr, "\n");
+    memset(tab, 0, sizeof(tab));
+    total = 0;
+    last = now;
+}
+
+int xenon_idle_nanosleep = -1;          /* also X360_CTL nanosleep=0|1 */
+
+void HELPER(xenon_pause)(CPUPPCState *env)
+{
+    CPUState *cs = env_cpu(env);
+
+    if (unlikely(xenon_idle_budget_ns < 0)) {
+        const char *s = getenv("X360_IDLE_US");
+        xenon_idle_budget_ns = (s ? atoi(s) : 50) * 1000LL;
+    }
+    if (xenon_idle_budget_ns == 0) {
+        return;
+    }
+    int64_t tpu = xenon_ticks_per_us(), now = xenon_ticks();
+    if (unlikely(xenon_spin_ns < 0)) {
+        const char *s = getenv("X360_SPIN_US");
+        xenon_spin_ns = (s ? atoi(s) : 30) * 1000LL;
+    }
+    if (now - env->xenon_pause_last < 20 * tpu) {
+        env->xenon_pause_streak++;
+    } else {
+        env->xenon_pause_streak = 0;
+        env->xenon_pause_start = now;
+    }
+    env->xenon_pause_last = now;
+    if (env->xenon_pause_streak < 64 ||
+        now - env->xenon_pause_start < xenon_spin_ns / 1000 * tpu) {
+        return;
+    }
+    int64_t end = now + xenon_idle_budget_ns / 1000 * tpu;
+    int64_t slept_from = now;
+    /*
+     * Wait on idle_wake_seq: qemu_cpu_kick (any interrupt or exit request
+     * from another thread) wakes us at once; the 10 us timeout re-checks
+     * the guest's spin condition (a lock released by a plain store).
+     * X360_IDLE_NANOSLEEP=1: the old nanosleep slices.
+     */
+    /*
+     * Futex wait opt-in (X360_IDLE_FUTEX=1): it has been seen to lose a
+     * cross-CPU wakeup, so it stays off by default.
+     */
+    int nslp = qatomic_read(&xenon_idle_nanosleep);
+    if (unlikely(nslp < 0)) {
+        nslp = getenv("X360_IDLE_FUTEX") == NULL;
+        qatomic_set(&xenon_idle_nanosleep, nslp);
+    }
+    qatomic_set(&cs->idle_sleeping, 1);
+    /* publish idle_sleeping before reading idle_wake_seq (qemu_cpu_kick) */
+    smp_mb();
+    for (;;) {
+        uint32_t seq = qatomic_load_acquire(&cs->idle_wake_seq);
+        if (qatomic_read(&cs->exit_request) ||
+            qatomic_read(&cs->interrupt_request) ||
+            (int32_t)qatomic_read(&cs->neg.icount_decr.u32) < 0) {
+            break;
+        }
+        if (nslp) {
+            struct timespec ts = { 0, 10000 };
+            nanosleep(&ts, NULL);
+        } else {
+            qemu_idle_wait(&cs->idle_wake_seq, seq, 10000);
+        }
+        now = xenon_ticks();
+        if (now >= end) {
+            break;
+        }
+    }
+    qatomic_set(&cs->idle_sleeping, 0);
+    env->xenon_pause_last = xenon_ticks();
+    {
+        /*
+         * X360_TIMELINE=1: idle spans (back-to-back sleeps less than 100 us
+         * apart) of 300 us or more, in the TL stream
+         */
+        static int tl = -1;
+        static __thread int64_t span_start, span_end;
+        static __thread uint32_t span_pc, span_lr;
+        if (unlikely(tl < 0)) {
+            tl = getenv("X360_TIMELINE") != NULL;
+        }
+        if (tl) {
+            int64_t t0 = get_clock() / 1000;
+            int64_t us = (env->xenon_pause_last - slept_from) / tpu;
+            if (t0 - us - span_end > 100) {
+                if (span_end - span_start >= 300) {
+                    fprintf(stderr, "TL %" PRId64 " idle cpu%d %" PRId64
+                            " us pc %08x lr %08x\n", span_end, cs->cpu_index,
+                            span_end - span_start, span_pc, span_lr);
+                }
+                span_start = t0 - us;
+                span_pc = env->nip;
+                span_lr = env->lr;
+            }
+            span_end = t0;
+        }
+    }
+    if (unlikely(xenon_pauselog())) {
+        pause_log(env, env->xenon_pause_last - slept_from, tpu);
+    }
+}
+#endif
+
+void (*ppc_xenon_ctrl_hook)(PowerPCCPU *cpu, target_ulong val);
+void (*ppc_xenon_hrmor_hook)(PowerPCCPU *cpu, target_ulong val);
+
+void HELPER(xenon_hrmor_write)(CPUPPCState *env, target_ulong val)
+{
+    env->spr[SPR_HRMOR] = val;
+    if (ppc_xenon_hrmor_hook) {
+        BQL_LOCK_GUARD();
+        ppc_xenon_hrmor_hook(env_archcpu(env), val);
+    }
+}
+
+/* Xbox 360 Xenon: CTRL.TE0/TE1 start and stop the two threads of a core. */
+void HELPER(xenon_ctrl_write)(CPUPPCState *env, target_ulong val)
+{
+    env->spr[SPR_CTRL] = val;
+    if (ppc_xenon_ctrl_hook) {
+        BQL_LOCK_GUARD();
+        ppc_xenon_ctrl_hook(env_archcpu(env), val);
     }
 }
 

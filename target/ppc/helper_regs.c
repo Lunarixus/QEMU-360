@@ -379,10 +379,25 @@ void check_tlb_flush(CPUPPCState *env, bool global)
 
     /* Handle global flushes first */
     if (global && (env->tlb_need_flush & TLB_NEED_GLOBAL_FLUSH)) {
-        env->tlb_need_flush &= ~TLB_NEED_GLOBAL_FLUSH;
+        env->tlb_need_flush &= ~(TLB_NEED_GLOBAL_FLUSH |
+                                 TLB_NEED_GLOBAL_RANGES);
         env->tlb_need_flush &= ~TLB_NEED_LOCAL_FLUSH;
+        env->xenon_rflush_n = 0;
         tlb_flush_all_cpus_synced(cs);
         return;
+    }
+    /*
+     * Xenon tlbie that dropped other CPUs' entries: just those pages, on
+     * every CPU, with the same synchronisation as a global flush.
+     */
+    if (global && (env->tlb_need_flush & TLB_NEED_GLOBAL_RANGES)) {
+        env->tlb_need_flush &= ~TLB_NEED_GLOBAL_RANGES;
+        for (uint32_t i = 0; i < env->xenon_rflush_n; i++) {
+            tlb_flush_range_by_mmuidx_all_cpus_synced(
+                cs, env->xenon_rflush[i].ea, 1ULL << env->xenon_rflush[i].shift,
+                (1 << NB_MMU_MODES) - 1, TARGET_LONG_BITS);
+        }
+        env->xenon_rflush_n = 0;
     }
 
     /* Then handle local ones */

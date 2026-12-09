@@ -72,7 +72,7 @@ static bool trans_BRH(DisasContext *ctx, arg_BRH *a)
 static bool do_ldst(DisasContext *ctx, int rt, int ra, TCGv displ, bool update,
                     bool store, MemOp mop)
 {
-    TCGv ea;
+    TCGv ea, full = NULL;
 
     if (update && (ra == 0 || (!store && ra == rt))) {
         gen_invalid(ctx);
@@ -80,6 +80,11 @@ static bool do_ldst(DisasContext *ctx, int rt, int ra, TCGv displ, bool update,
     }
     gen_set_access_type(ctx, ACCESS_INT);
 
+    if (update && ctx->xenon && NARROW_MODE(ctx)) {
+        /* computed before the access: displ may be rt (lwzux rt,ra,rt) */
+        full = tcg_temp_new();
+        tcg_gen_add_tl(full, cpu_gpr[ra], displ);
+    }
     ea = do_ea_calc(ctx, ra, displ);
     mop ^= ctx->default_tcg_memop_mask;
     if (store) {
@@ -88,7 +93,17 @@ static bool do_ldst(DisasContext *ctx, int rt, int ra, TCGv displ, bool update,
         tcg_gen_qemu_ld_tl(cpu_gpr[rt], ea, ctx->mem_idx, mop);
     }
     if (update) {
-        tcg_gen_mov_tl(cpu_gpr[ra], ea);
+        if (full) {
+            /*
+             * Xenon: in 32-bit mode only the storage access uses the low 32
+             * bits; RA gets the full 64-bit sum.  The 360 kernel's interrupt
+             * entry keeps the interrupted r1 in r1's upper half across
+             * "stwu r1,-0x700(r1)".  xenon-emu does the same.
+             */
+            tcg_gen_mov_tl(cpu_gpr[ra], full);
+        } else {
+            tcg_gen_mov_tl(cpu_gpr[ra], ea);
+        }
     }
     return true;
 }
@@ -1515,6 +1530,22 @@ static bool trans_OR(DisasContext *ctx, arg_OR *a)
             gen_store_spr(SPR_PPR, t0);
         }
 #if !defined(CONFIG_USER_ONLY)
+        if (ctx->xenon) {
+            /*
+             * Xenon: the kernel's idle loop and spin-waits issue these
+             * hints on every iteration.  Raising the priority back needs
+             * no yield.  Lowering it ends the TB through a helper that
+             * puts the host thread to sleep briefly when the vCPU is
+             * spinning tightly (woken by any interrupt or kick), instead
+             * of an EXCP_HLT longjmp out of cpu_exec each time.
+             */
+            if (prio && prio <= 3) {
+                gen_update_nip(ctx, ctx->base.pc_next);
+                gen_helper_xenon_pause(tcg_env);
+                ctx->base.is_jmp = DISAS_EXIT;
+            }
+            return true;
+        }
         /*
          * Pause out of TCG otherwise spin loops with smt_low eat too
          * much CPU and the kernel hangs.  This applies to all
