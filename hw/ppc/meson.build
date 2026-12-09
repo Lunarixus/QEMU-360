@@ -93,10 +93,19 @@ ppc_ss.add(when: 'CONFIG_AMIGAONE', if_true: files('amigaone.c'))
 ppc_ss.add(when: 'CONFIG_PEGASOS', if_true: files('pegasos.c'))
 # Xbox 360
 ppc_ss.add(when: 'CONFIG_XBOX360', if_true: files(
+  'xenos_gpu.c',
+  'xenos_translate.c',
+  'xenos_capture.c',
   'xbox360_sata.c',
   'xbox360_enet.c',
   'xbox360_xma.c',
+  'xbox360.c',
 ))
+if host_os == 'darwin'
+  # Xenos on the host GPU (Metal); the shader library is #embed'ed
+  metalframework = dependency('appleframeworks', modules: ['Metal', 'Foundation'])
+  ppc_ss.add(when: 'CONFIG_XBOX360', if_true: [files('xenos_metal.m'), metalframework])
+endif
 # XMA audio decoding (optional): FFmpeg's xma2 decoder
 x360_avcodec = dependency('libavcodec', required: false)
 x360_avutil = dependency('libavutil', required: false)
