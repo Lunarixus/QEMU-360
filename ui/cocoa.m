@@ -104,6 +104,21 @@ static CGInterpolationQuality zoom_interpolation = kCGInterpolationNone;
 static NSTextField *pauseLabel;
 
 static bool allow_events;
+/*
+ * QEMU_EMU_WINDOW=1: an emulator-style window that keeps its size when
+ * the guest changes resolution, scales the picture to fit with black bars,
+ * and reports its size in points (the Xbox 360 machine turns that into the
+ * HDMI display's resolution).
+ */
+static bool emu_window(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("QEMU_EMU_WINDOW");
+        v = e && *e && strcmp(e, "0");
+    }
+    return v;
+}
 
 static NSInteger cbchangecount = -1;
 static QemuClipboardInfo *cbinfo;
@@ -396,6 +411,10 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
     CGContextSetInterpolationQuality (viewContextRef, zoom_interpolation);
     CGContextSetShouldAntialias (viewContextRef, NO);
 
+    if (emu_window()) {
+        CGContextSetRGBFillColor(viewContextRef, 0, 0, 0, 1.0);
+        CGContextFillRect(viewContextRef, NSRectToCGRect(rect));
+    }
     // draw screen bitmap directly to Core Graphics context
     if (!pixman_image) {
         // Draw request before any guest device has set up a framebuffer:
@@ -497,6 +516,12 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 
 - (void) resizeWindow
 {
+    if (emu_window()) {
+        /* the window keeps its size; the picture is scaled into it */
+        [self updateBounds];
+        [self setNeedsDisplay:YES];
+        return;
+    }
     [[self window] setContentAspectRatio:NSMakeSize(screen.width, screen.height)];
 
     if (!([[self window] styleMask] & NSWindowStyleMaskResizable)) {
@@ -515,6 +540,21 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 
 - (void) updateBounds
 {
+    if (emu_window() && screen.width > 0 && screen.height > 0) {
+        /* fit the guest picture into the view, centred, aspect kept */
+        NSSize f = [self frame].size;
+        CGFloat fa = f.width / MAX(f.height, 1.0);
+        CGFloat ga = (CGFloat)screen.width / screen.height;
+        CGFloat bw = screen.width, bh = screen.height;
+        if (fa > ga) {
+            bw = screen.height * fa;
+        } else {
+            bh = screen.width / fa;
+        }
+        [self setBounds:NSMakeRect(-(bw - screen.width) / 2, -(bh - screen.height) / 2,
+                                   bw, bh)];
+        return;
+    }
     [self setBoundsSize:NSMakeSize(screen.width, screen.height)];
 }
 
@@ -561,10 +601,22 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 
     info.xoff = 0;
     info.yoff = 0;
-    info.width = frameSize.width * [[self window] backingScaleFactor];
-    info.height = frameSize.height * [[self window] backingScaleFactor];
+    if (emu_window()) {
+        info.width = frameSize.width;           /* points: 1280x720 = 720p */
+        info.height = frameSize.height;
+    } else {
+        info.width = frameSize.width * [[self window] backingScaleFactor];
+        info.height = frameSize.height * [[self window] backingScaleFactor];
+    }
 
-    qemu_console_set_ui_info(dcl.con, &info, TRUE);
+    /*
+     * Emulator window: the first size goes out at once, so the console sees
+     * the window before it reads the display's EDID early in boot.
+     */
+    static bool sent;
+    bool delay = !emu_window() || sent;
+    sent = true;
+    qemu_console_set_ui_info(dcl.con, &info, delay);
 }
 
 #pragma clang diagnostic pop
@@ -602,6 +654,9 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
         screen.height = h;
         [self resizeWindow];
         [self updateBounds];
+        if (emu_window()) {
+            [[self window] setTitle:[NSString stringWithFormat:@"Xbox 360 \u2014 %d\u00d7%d", w, h]];
+        }
     }
 
     // update screenBuffer
@@ -1057,7 +1112,9 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 {
     COCOA_DEBUG("QemuCocoaView: grabMouse\n");
 
-    if (qemu_name)
+    if (emu_window())
+        [[self window] setTitle:[NSString stringWithFormat:@"Xbox 360 \u2014 %d\u00d7%d - (Press  " UC_CTRL_KEY " " UC_ALT_KEY " G  to release Mouse)", screen.width, screen.height]];
+    else if (qemu_name)
         [[self window] setTitle:[NSString stringWithFormat:@"QEMU %s - (Press  " UC_CTRL_KEY " " UC_ALT_KEY " G  to release Mouse)", qemu_name]];
     else
         [[self window] setTitle:@"QEMU - (Press  " UC_CTRL_KEY " " UC_ALT_KEY " G  to release Mouse)"];
@@ -1070,7 +1127,9 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 {
     COCOA_DEBUG("QemuCocoaView: ungrabMouse\n");
 
-    if (qemu_name)
+    if (emu_window())
+        [[self window] setTitle:[NSString stringWithFormat:@"Xbox 360 \u2014 %d\u00d7%d", screen.width, screen.height]];
+    else if (qemu_name)
         [[self window] setTitle:[NSString stringWithFormat:@"QEMU %s", qemu_name]];
     else
         [[self window] setTitle:@"QEMU"];
@@ -1164,7 +1223,8 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
     if (self) {
 
         // create a view and add it to the window
-        cocoaView = [[QemuCocoaView alloc] initWithFrame:NSMakeRect(0.0, 0.0, 640.0, 480.0)];
+        cocoaView = [[QemuCocoaView alloc] initWithFrame:emu_window() ?
+            NSMakeRect(0.0, 0.0, 1280.0, 720.0) : NSMakeRect(0.0, 0.0, 640.0, 480.0)];
         if(!cocoaView) {
             error_report("(cocoa) can't create a view");
             exit(1);
@@ -1172,7 +1232,8 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 
         // create a window
         window = [[NSWindow alloc] initWithContentRect:[cocoaView frame]
-            styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskMiniaturizable|NSWindowStyleMaskClosable
+            styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskMiniaturizable|NSWindowStyleMaskClosable|
+                      (emu_window() ? NSWindowStyleMaskResizable : 0)
             backing:NSBackingStoreBuffered defer:NO];
         if(!window) {
             error_report("(cocoa) can't create window");
@@ -1180,7 +1241,12 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
         }
         [window setAcceptsMouseMovedEvents:YES];
         [window setCollectionBehavior:NSWindowCollectionBehaviorFullScreenPrimary];
-        [window setTitle:qemu_name ? [NSString stringWithFormat:@"QEMU %s", qemu_name] : @"QEMU"];
+        [window setTitle:emu_window() ? @"Xbox 360" :
+                         qemu_name ? [NSString stringWithFormat:@"QEMU %s", qemu_name] : @"QEMU"];
+        if (emu_window()) {
+            [window setContentMinSize:NSMakeSize(320, 180)];
+            [window setBackgroundColor:[NSColor blackColor]];
+        }
         [window setContentView:cocoaView];
         [window makeKeyAndOrderFront:self];
         [window center];
