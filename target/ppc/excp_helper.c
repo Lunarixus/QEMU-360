@@ -1725,8 +1725,12 @@ void powerpc_excp(PowerPCCPU *cpu, int excp)
     }
 
     qemu_log_mask(CPU_LOG_INT, "Raise exception at " TARGET_FMT_lx
-                  " => %s (%d) error=%02x\n", env->nip, powerpc_excp_name(excp),
-                  excp, env->error_code);
+                  " => %s (%d) error=%02x cpu=%d msr=%" PRIx64 " r1=%"
+                  PRIx64 " dar=%" PRIx64 "\n", env->nip,
+                  powerpc_excp_name(excp), excp, env->error_code,
+                  env_cpu(env)->cpu_index,
+                  (uint64_t)env->msr, (uint64_t)env->gpr[1],
+                  (uint64_t)env->spr[SPR_DAR]);
     env->excp_stats[excp]++;
 
     switch (env->excp_model) {
