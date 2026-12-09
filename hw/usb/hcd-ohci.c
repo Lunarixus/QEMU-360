@@ -1098,6 +1098,25 @@ static int ohci_service_td(OHCIState *ohci, struct ohci_ed *ed)
     } else {
         if (ret >= 0) {
             trace_usb_ohci_td_underrun();
+            /*
+             * OHCI 1.0a 4.3.1.3.5: on a short packet the HC still updates
+             * CurrentBufferPointer to the byte after the last one received
+             * (and the data toggle), so the driver can count the bytes.
+             * The Xbox 360 kernel relies on this to size descriptor reads.
+             */
+            if (ret > 0) {
+                if ((td.cbp & 0xfff) + ret > 0xfff) {
+                    td.cbp = (td.be & ~0xfff) + ((td.cbp + ret) & 0xfff);
+                } else {
+                    td.cbp += ret;
+                }
+                td.flags |= OHCI_TD_T1;
+                td.flags ^= OHCI_TD_T0;
+                ed->head &= ~OHCI_ED_C;
+                if (td.flags & OHCI_TD_T0) {
+                    ed->head |= OHCI_ED_C;
+                }
+            }
             OHCI_SET_BM(td.flags, TD_CC, OHCI_CC_DATAUNDERRUN);
         } else {
             switch (ret) {
