@@ -22,6 +22,10 @@
  * THE SOFTWARE.
  */
 #include "qemu/osdep.h"
+
+#ifdef CONFIG_DARWIN
+__thread int qemu_jit_mode;
+#endif
 #include "qapi/error.h"
 #include "qemu/cutils.h"
 #include "qemu/sockets.h"

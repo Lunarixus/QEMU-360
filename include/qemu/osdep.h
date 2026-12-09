@@ -862,14 +862,28 @@ size_t qemu_get_host_physmem(void);
  * for the current thread.
  */
 #ifdef __APPLE__
+/*
+ * The toggle is a system call; cpu_tb_exec asks for execute mode on every
+ * entry into generated code, almost always when it is already set.  Cache
+ * this thread's mode (all toggles go through these two helpers).
+ * 0 = unknown, 1 = execute, 2 = write.
+ */
+extern __thread int qemu_jit_mode;
+
 static inline void qemu_thread_jit_execute(void)
 {
-    pthread_jit_write_protect_np(true);
+    if (qemu_jit_mode != 1) {
+        pthread_jit_write_protect_np(true);
+        qemu_jit_mode = 1;
+    }
 }
 
 static inline void qemu_thread_jit_write(void)
 {
-    pthread_jit_write_protect_np(false);
+    if (qemu_jit_mode != 2) {
+        pthread_jit_write_protect_np(false);
+        qemu_jit_mode = 2;
+    }
 }
 #else
 static inline void qemu_thread_jit_write(void) {}
