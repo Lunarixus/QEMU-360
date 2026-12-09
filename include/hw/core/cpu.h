@@ -529,6 +529,13 @@ struct CPUState {
     MemoryRegion *memory;
 
     struct CPUJumpCache *tb_jmp_cache;
+    /*
+     * Idle sleep in a priority-hint pause (Xenon): the vCPU waits on
+     * idle_wake_seq while idle_sleeping; qemu_cpu_kick bumps it and wakes
+     * the thread at once (instead of after the sleep slice).
+     */
+    uint32_t idle_wake_seq;
+    uint32_t idle_sleeping;
 
     GArray *gdb_regs;
     int gdb_num_regs;

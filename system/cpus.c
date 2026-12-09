@@ -23,6 +23,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/idle-wait.h"
 #include "qemu/coroutine-tls.h"
 #include "qapi/error.h"
 #include "exec/gdbstub.h"
@@ -441,6 +442,12 @@ void cpus_kick_thread(CPUState *cpu)
 
 void qemu_cpu_kick(CPUState *cpu)
 {
+    qatomic_inc(&cpu->idle_wake_seq);
+    /* pairs with the barrier after setting idle_sleeping in the sleeper */
+    smp_mb();
+    if (qatomic_read(&cpu->idle_sleeping)) {
+        qemu_idle_wake(&cpu->idle_wake_seq);
+    }
     qemu_cond_broadcast(cpu->halt_cond);
     if (cpus_accel->kick_vcpu_thread) {
         cpus_accel->kick_vcpu_thread(cpu);

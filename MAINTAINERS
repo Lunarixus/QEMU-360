@@ -3590,6 +3590,7 @@ F: system/vl.c
 F: system/main.c
 F: system/cpus.c
 F: system/cpu-timers.c
+F: include/qemu/idle-wait.h
 F: system/runstate*
 F: migration/cpu-throttle.c
 F: qapi/run-state.json
