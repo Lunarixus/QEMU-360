@@ -21,6 +21,7 @@ typedef struct Tx {
     const uint32_t *code;
     unsigned nslots;            /* 96-bit instruction slots */
     bool pixel;
+    bool mx;                    /* writes eM#: memory export */
     XenosShaderInfo *info;
 } Tx;
 
@@ -148,7 +149,14 @@ static void emit_export(Tx *t, unsigned dst, unsigned mask_v, unsigned mask_s,
             }
             return;
         }
-    } else {
+    }
+    if (t->mx && dst == 32) {
+        target = "mx.ea";                       /* export address */
+    } else if (t->mx && dst >= 33 && dst <= 37) {
+        snprintf(buf, sizeof(buf), "mx.em[%u]", dst - 33);
+        target = buf;
+        OUT("mx.w |= %uu;\n", 1u << (dst - 33));
+    } else if (!t->pixel) {
         if (dst < 16) {
             snprintf(buf, sizeof(buf), "io.o[%u]", dst);
             target = buf;
@@ -164,7 +172,7 @@ static void emit_export(Tx *t, unsigned dst, unsigned mask_v, unsigned mask_s,
             fprintf(stderr, "xenos: dropped export dst %u (%s)\n", dst,
                     t->pixel ? "ps" : "vs");
         }
-        return;                                 /* memexport etc.: dropped */
+        return;
     }
     for (int i = 0; i < 4; i++) {
         unsigned b = 1u << i;
@@ -765,6 +773,124 @@ static void scan_textures(Tx *t, unsigned ncf)
     }
 }
 
+/* number of control-flow instructions; *complex: jumps, calls or loops */
+static unsigned cf_count(const uint32_t *code, unsigned nslots, bool *complex)
+{
+    unsigned ncf = 0, min_exec = nslots;
+
+    *complex = false;
+    /* control flow occupies the slots before the first exec'd slot */
+    for (unsigned c = 0; c / 2 < min_exec && c / 2 < nslots; c++) {
+        uint32_t d0, d1;
+        cf_decode(code, c, &d0, &d1);
+        unsigned opc = (d1 >> 12) & 0xf;
+        if ((opc >= 1 && opc <= 6) || opc == 13 || opc == 14) {
+            if (((d0 >> 12) & 7) && (d0 & 0xfff) < min_exec) {
+                min_exec = d0 & 0xfff;
+            }
+        } else if (opc >= 7 && opc <= 11) {
+            *complex = true;
+        }
+        ncf = c + 1;
+    }
+    if (ncf / 2 > min_exec) {
+        ncf = min_exec * 2;
+    }
+    return ncf;
+}
+
+/*
+ * Memory export: the eM# registers written (bit n = eM<n>) and the float
+ * constants holding the streams eA is built from.  The shader validator
+ * requires eA to be written by `mad eA, index, scale, c#` with the stream
+ * constant as the last operand, which is what is recognised here.
+ */
+static unsigned scan_memexport(const uint32_t *code, unsigned nslots,
+                               unsigned ncf, XenosMemExport *mx)
+{
+    unsigned em = 0;
+
+    if (mx) {
+        mx->nstreams = 0;
+    }
+    for (unsigned c = 0; c < ncf; c++) {
+        uint32_t d0, d1;
+        cf_decode(code, c, &d0, &d1);
+        unsigned opc = (d1 >> 12) & 0xf;
+        if (!((opc >= 1 && opc <= 6) || opc == 13 || opc == 14)) {
+            continue;
+        }
+        unsigned addr = d0 & 0xfff, count = (d0 >> 12) & 7,
+                 seq = (d0 >> 16) & 0xfff;
+        for (unsigned i = 0; i < count && addr + i < nslots; i++) {
+            const uint32_t *w = &code[(addr + i) * 3];
+            if (((seq >> (i * 2)) & 1) || !((w[0] >> 15) & 1)) {
+                continue;                       /* fetch, or not an export */
+            }
+            unsigned dst = w[0] & 0x3f;
+            unsigned vmask = (w[0] >> 16) & 0xf, smask = (w[0] >> 20) & 0xf;
+            if (dst >= 33 && dst <= 37 && (vmask | smask)) {
+                em |= 1u << (dst - 33);
+            }
+            if (dst != 32 || !mx || mx->nstreams == XENOS_MAX_MX_STREAMS) {
+                continue;
+            }
+            bool sel1 = (w[2] >> 31) & 1, sel2 = (w[2] >> 30) & 1;
+            bool sel3 = (w[2] >> 29) & 1;
+            bool c0rel = (w[1] >> 31) & 1, c1rel = (w[1] >> 30) & 1;
+            bool addressed = (sel1 && sel2) ? c0rel : c1rel;
+            bool mad = ((w[2] >> 24) & 0x1f) == 11;
+            bool plain = !((w[1] >> 24) & 1) && !((w[0] >> 7) & 1) &&
+                         (w[1] & 0xff) == 0;    /* no negate, abs, swizzle */
+            if (mad && vmask == 0xf && !smask && !((w[0] >> 24) & 1) &&
+                !sel3 && !addressed && plain) {
+                unsigned k = w[2] & 0xff, n;
+                for (n = 0; n < mx->nstreams && mx->stream[n] != k; n++) {
+                }
+                if (n == mx->nstreams) {
+                    mx->stream[mx->nstreams++] = k;
+                }
+            }
+        }
+    }
+    if (mx) {
+        mx->em = em;
+    }
+    return em;
+}
+
+void xenos_memexport_scan(const uint32_t *code, unsigned ndwords,
+                          XenosMemExport *mx)
+{
+    bool complex;
+    unsigned nslots = ndwords / 3;
+    scan_memexport(code, nslots, cf_count(code, nslots, &complex), mx);
+}
+
+/* the end of the guest program (or an alloc): write the open export */
+static void emit_mx_flush(Tx *t)
+{
+    if (t->mx) {
+        OUT("xe_memexport(ram, mx, %s);\n", t->pixel ? "io.killed" : "false");
+    }
+}
+
+static void emit_return(Tx *t)
+{
+    emit_mx_flush(t);
+    OUT("return;\n");
+}
+
+static void emit_alloc(Tx *t, uint32_t d1)
+{
+    if (t->mx) {
+        emit_mx_flush(t);
+        if (((d1 >> 9) & 3) == 3) {
+            OUT("mx.ea = float4(0.0f);\n");     /* alloc export */
+        }
+    }
+}
+
 char *xenos_msl_translate(const uint32_t *code, unsigned ndwords, bool pixel,
                           XenosShaderInfo *info)
 {
@@ -777,42 +903,29 @@ char *xenos_msl_translate(const uint32_t *code, unsigned ndwords, bool pixel,
     Tx tx = { .s = g_string_new(NULL), .code = code, .nslots = ndwords / 3,
               .pixel = pixel, .info = info ? info : &dummy };
     Tx *t = &tx;
-    unsigned ncf = 0, min_exec = tx.nslots;
-    bool complex = false;
-
-    /* control flow occupies the slots before the first exec'd slot */
-    for (unsigned c = 0; c / 2 < min_exec && c / 2 < tx.nslots; c++) {
-        uint32_t d0, d1;
-        cf_decode(code, c, &d0, &d1);
-        unsigned opc = (d1 >> 12) & 0xf;
-        if ((opc >= 1 && opc <= 6) || opc == 13 || opc == 14) {
-            if (((d0 >> 12) & 7) && (d0 & 0xfff) < min_exec) {
-                min_exec = d0 & 0xfff;
-            }
-        } else if (opc >= 7 && opc <= 11) {
-            complex = true;
-        }
-        ncf = c + 1;
-    }
-    if (ncf / 2 > min_exec) {
-        ncf = min_exec * 2;
-    }
+    bool complex;
+    unsigned ncf = cf_count(code, tx.nslots, &complex);
 
     unsigned max_reg;
     bool rel;
     scan_regs(t, ncf, &max_reg, &rel);
     scan_textures(t, ncf);
+    tx.mx = scan_memexport(code, tx.nslots, ncf, NULL) != 0;
     unsigned nr = rel ? 128 : MAX(max_reg + 1, pixel ? 16u : 1u);
 
     if (pixel) {
-        OUT("static void guest_main(thread XeIO &io, device const uint *ram,\n"
+        OUT("static void guest_main(thread XeIO &io, XE_RAM ram,\n"
             "                       device const uint *st,\n"
             "                       array<texture2d<float>, 16> tex,\n"
             "                       array<sampler, 16> smp)\n{\n"
             "(void)tex; (void)smp;\n");
     } else {
-        OUT("static void guest_main(thread XeIO &io, device const uint *ram,\n"
+        OUT("static void guest_main(thread XeIO &io, XE_RAM ram,\n"
             "                       device const uint *st)\n{\n");
+    }
+    if (tx.mx) {
+        OUT("XeMx mx;\nmx.ea = float4(0.0f); mx.w = 0u;\n"
+            "for (int i = 0; i < 5; i++) { mx.em[i] = float4(0.0f); }\n");
     }
     OUT("float4 r[%u];\n", nr);
     OUT("for (int i = 0; i < %u; i++) { r[i] = float4(0.0f); }\n", nr);
@@ -846,7 +959,7 @@ char *xenos_msl_translate(const uint32_t *code, unsigned ndwords, bool pixel,
             case 1: case 2:
                 emit_exec_body(t, d0);
                 if (end) {
-                    OUT("return;\n");
+                    emit_return(t);
                 }
                 break;
             case 3: case 4: case 13: case 14:
@@ -854,7 +967,7 @@ char *xenos_msl_translate(const uint32_t *code, unsigned ndwords, bool pixel,
                     cond ? "true" : "false");
                 emit_exec_body(t, d0);
                 if (end) {
-                    OUT("return;\n");
+                    emit_return(t);
                 }
                 OUT("}\n");
                 break;
@@ -862,14 +975,18 @@ char *xenos_msl_translate(const uint32_t *code, unsigned ndwords, bool pixel,
                 OUT("if (p == %s) {\n", cond ? "true" : "false");
                 emit_exec_body(t, d0);
                 if (end) {
-                    OUT("return;\n");
+                    emit_return(t);
                 }
                 OUT("}\n");
+                break;
+            case 12:
+                emit_alloc(t, d1);
                 break;
             default:
                 break;
             }
         }
+        emit_mx_flush(t);
         OUT("}\n");
         return g_string_free(tx.s, false);
     }
@@ -892,7 +1009,7 @@ char *xenos_msl_translate(const uint32_t *code, unsigned ndwords, bool pixel,
         case 1: case 2:
             emit_exec_body(t, d0);
             if (end) {
-                OUT("return;\n");
+                emit_return(t);
             }
             break;
         case 3: case 4: case 13: case 14:
@@ -900,7 +1017,7 @@ char *xenos_msl_translate(const uint32_t *code, unsigned ndwords, bool pixel,
                 cond ? "true" : "false");
             emit_exec_body(t, d0);
             if (end) {
-                OUT("return;\n");
+                emit_return(t);
             }
             OUT("}\n");
             break;
@@ -908,7 +1025,7 @@ char *xenos_msl_translate(const uint32_t *code, unsigned ndwords, bool pixel,
             OUT("if (p == %s) {\n", cond ? "true" : "false");
             emit_exec_body(t, d0);
             if (end) {
-                OUT("return;\n");
+                emit_return(t);
             }
             OUT("}\n");
             break;
@@ -967,11 +1084,18 @@ char *xenos_msl_translate(const uint32_t *code, unsigned ndwords, bool pixel,
         case 10:                                /* RETURN */
             OUT("if (csp > 0) { pc = cstk[--csp]; break; }\n");
             break;
-        default: /* NOP, ALLOC, MARK_VS_FETCH_DONE */
+        case 12:
+            emit_alloc(t, d1);
+            break;
+        default: /* NOP, MARK_VS_FETCH_DONE */
             break;
         }
         OUT("pc = %uu; break;\n}\n", c + 1);
     }
-    OUT("default: return;\n}\n}\n}\n");
+    OUT("default:\n");
+    emit_return(t);
+    OUT("}\n}\n");
+    emit_mx_flush(t);
+    OUT("}\n");
     return g_string_free(tx.s, false);
 }

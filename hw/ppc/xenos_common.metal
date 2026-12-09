@@ -28,6 +28,13 @@ using namespace metal;
 #define XE_EDRAM_WORDS  2621440u            /* 10 MiB */
 #define XE_RAM_MASK     0x1fffffffu
 
+/* guest RAM as guest shaders see it: writable when they export to memory */
+#ifdef XE_MEMEXPORT
+#define XE_RAM device uint *
+#else
+#define XE_RAM device const uint *
+#endif
+
 /* ------------------------------------------------------------------ */
 /* per-draw parameters (layout shared with xenos_metal.m)              */
 
@@ -1167,15 +1174,183 @@ static inline bool xbool(device const uint *st, uint i)
     return ((reg(st, 0x4900u + (i >> 5)) >> (i & 31u)) & 1u) != 0u;
 }
 
+#ifdef XE_MEMEXPORT
+/*
+ * Memory export: eA holds an export stream -- X: base address in dwords
+ * (bits 0-29, tagged 0b01 in bits 30-31), Y: element index + 2^23, Z: format
+ * and endianness, W: element count + 2^23 -- and eM0..eM4 the values of
+ * elements index..index+4.  The open export is written at alloc
+ * instructions and at the end of the shader; elements past the count, and
+ * all of them when eA is not a valid stream, are dropped.  Format
+ * conversion follows Xenia (spirv_shader_translator_memexport.cc).
+ */
+struct XeMx {
+    float4 ea;
+    float4 em[5];
+    uint w;                         /* eM# written since the last export */
+};
+
+static inline uint mx_fixed(float v, uint bits, bool sgn, bool norm)
+{
+    uint mask = (1u << bits) - 1u;
+    v = isnan(v) ? 0.0f : v;
+    if (sgn) {
+        if (norm) {
+            v = clamp(v, -1.0f, 1.0f) * float((1u << (bits - 1u)) - 1u);
+        }
+        return uint(int(v + (v < 0.0f ? -0.5f : 0.5f))) & mask;
+    }
+    if (norm) {
+        v = clamp(v, 0.0f, 1.0f) * float(mask);
+    }
+    return uint(max(v + 0.5f, 0.0f)) & mask;
+}
+
+/* one element in its memory format (words in order), lg = log2 of its size */
+static bool mx_pack(float4 v, uint z, thread uint4 &o, thread uint &lg)
+{
+    bool sgn = (z >> 16) & 1u, norm = !((z >> 17) & 1u);
+    uint4 b;
+
+    if ((z >> 19) & 1u) {
+        v = v.zyxw;                 /* red/blue swap */
+    }
+    o = uint4(0u);
+    switch ((z >> 8) & 0x3fu) {
+    case 2u: case 8u: case 9u:      /* 8, 8_A, 8_B */
+        b = uint4(8u, 0u, 0u, 0u); lg = 0u; break;
+    case 3u:                        /* 1_5_5_5 */
+        b = uint4(5u, 5u, 5u, 1u); lg = 1u; break;
+    case 4u:                        /* 5_6_5 */
+        b = uint4(5u, 6u, 5u, 0u); lg = 1u; break;
+    case 5u:                        /* 6_5_5 */
+        b = uint4(5u, 5u, 6u, 0u); lg = 1u; break;
+    case 6u: case 14u: case 50u:    /* 8_8_8_8 */
+        b = uint4(8u); lg = 2u; break;
+    case 7u: case 54u:              /* 2_10_10_10 */
+        b = uint4(10u, 10u, 10u, 2u); lg = 2u; break;
+    case 10u:                       /* 8_8 */
+        b = uint4(8u, 8u, 0u, 0u); lg = 1u; break;
+    case 15u:                       /* 4_4_4_4 */
+        b = uint4(4u); lg = 1u; break;
+    case 16u: case 55u:             /* 10_11_11 */
+        b = uint4(11u, 11u, 10u, 0u); lg = 2u; break;
+    case 17u: case 56u:             /* 11_11_10 */
+        b = uint4(10u, 11u, 11u, 0u); lg = 2u; break;
+    case 24u:                       /* 16 */
+        b = uint4(16u, 0u, 0u, 0u); lg = 1u; break;
+    case 25u:                       /* 16_16 */
+        b = uint4(16u, 16u, 0u, 0u); lg = 2u; break;
+    case 26u:                       /* 16_16_16_16 */
+        o.x = mx_fixed(v.x, 16u, sgn, norm) | (mx_fixed(v.y, 16u, sgn, norm) << 16);
+        o.y = mx_fixed(v.z, 16u, sgn, norm) | (mx_fixed(v.w, 16u, sgn, norm) << 16);
+        lg = 3u;
+        return true;
+    case 30u:                       /* 16_FLOAT */
+        o.x = f2xhalf(v.x);
+        lg = 1u;
+        return true;
+    case 31u:                       /* 16_16_FLOAT */
+        o.x = f2xhalf(v.x) | (f2xhalf(v.y) << 16);
+        lg = 2u;
+        return true;
+    case 32u:                       /* 16_16_16_16_FLOAT */
+        o.x = f2xhalf(v.x) | (f2xhalf(v.y) << 16);
+        o.y = f2xhalf(v.z) | (f2xhalf(v.w) << 16);
+        lg = 3u;
+        return true;
+    case 36u:                       /* 32_FLOAT */
+        o.x = as_type<uint>(v.x);
+        lg = 2u;
+        return true;
+    case 37u:                       /* 32_32_FLOAT */
+        o.xy = as_type<uint2>(v.xy);
+        lg = 3u;
+        return true;
+    case 38u:                       /* 32_32_32_32_FLOAT */
+        o = as_type<uint4>(v);
+        lg = 4u;
+        return true;
+    default:
+        return false;
+    }
+    uint sh = 0u;
+    for (uint i = 0u; i < 4u && b[i]; i++) {
+        o.x |= mx_fixed(v[i], b[i], sgn, norm) << sh;
+        sh += b[i];
+    }
+    return true;
+}
+
+static inline uint4 mx_endian(uint4 o, uint e)
+{
+    if (e == 4u) {                  /* 8in64 */
+        o = o.yxwz;
+        e = 2u;
+    } else if (e == 5u) {           /* 8in128 */
+        o = o.wzyx;
+        e = 2u;
+    }
+    return uint4(gswap(o.x, e), gswap(o.y, e), gswap(o.z, e), gswap(o.w, e));
+}
+
+static void mx_write(device uint *ram, thread const XeMx &mx, bool killed)
+{
+    uint4 a = as_type<uint4>(mx.ea);
+    uint w = mx.w;
+
+    if (!w || killed ||
+        any((a >> uint4(30u, 23u, 20u, 23u)) != uint4(1u, 0x96u, 0x4b0u, 0x96u))) {
+        return;
+    }
+    uint idx = a.y & 0x7fffffu, cnt = a.w & 0x7fffffu;
+    uint n = cnt > idx ? min(cnt - idx, 5u) : 0u;
+    w &= (1u << n) - 1u;
+    for (uint k = 0u; k < 5u; k++) {
+        if (!((w >> k) & 1u)) {
+            continue;
+        }
+        uint4 o;
+        uint lg;
+        if (!mx_pack(mx.em[k], a.z, o, lg)) {
+            return;
+        }
+        o = mx_endian(o, a.z & 7u);
+        uint addr = ((a.x << 2) + ((idx + k) << lg)) & XE_RAM_MASK;
+        if (lg < 2u) {
+            /* bytes and halves: other invocations may own the rest */
+            uint sh = (addr & (lg ? 2u : 3u)) * 8u;
+            uint m = (lg ? 0xffffu : 0xffu) << sh;
+            device atomic_uint *p = (device atomic_uint *)&ram[addr >> 2];
+            atomic_fetch_and_explicit(p, ~m, memory_order_relaxed);
+            atomic_fetch_or_explicit(p, (o.x << sh) & m, memory_order_relaxed);
+        } else {
+            for (uint i = 0u; i < (1u << (lg - 2u)); i++) {
+                ram[((addr >> 2) + i) & (XE_RAM_MASK >> 2)] = o[i];
+            }
+        }
+    }
+}
+
+static void xe_memexport(device uint *ram, thread XeMx &mx, bool killed)
+{
+    mx_write(ram, mx, killed);
+    mx.w = 0u;
+    for (int i = 0; i < 5; i++) {
+        mx.em[i] = float4(0.0f);
+    }
+}
+#endif
+
 /* ------------------------------------------------------------------ */
 /* vertex shader stage (compute)                                       */
 
 #ifdef XE_VS
-static void guest_main(thread XeIO &io, device const uint *ram,
+static void guest_main(thread XeIO &io, XE_RAM ram,
                        device const uint *st);
 
 kernel void xe_vs(uint tid [[thread_position_in_grid]],
-                  device const uint *ram [[buffer(0)]],
+                  XE_RAM ram [[buffer(0)]],
                   device const uint *st [[buffer(1)]],
                   constant XeDraw &d [[buffer(2)]],
                   device float4 *pv [[buffer(3)]],
@@ -1606,7 +1781,7 @@ static inline uint rbreg(device const uint *st, uint r)
     return reg(st, r);
 }
 
-static void guest_main(thread XeIO &io, device const uint *ram,
+static void guest_main(thread XeIO &io, XE_RAM ram,
                        device const uint *st, array<texture2d<float>, 16> tex,
                        array<sampler, 16> smp);
 
@@ -1630,7 +1805,7 @@ fragment void xe_ps(XeV2F in [[stage_in]],
                     texture2d<uint, access::read_write> edt
                         [[texture(16), raster_order_group(0)]],
 #endif
-                    device const uint *ram [[buffer(1)]],
+                    XE_RAM ram [[buffer(1)]],
                     device const uint *st [[buffer(2)]],
                     constant XeDraw &d [[buffer(3)]],
                     array<texture2d<float>, 16> tex [[texture(0)]],
@@ -1917,7 +2092,7 @@ struct XeHrOut {
 };
 
 fragment XeHrOut xe_ps_hr(XeV2F in [[stage_in]],
-                          device const uint *ram [[buffer(1)]],
+                          XE_RAM ram [[buffer(1)]],
                           device const uint *st [[buffer(2)]],
                           constant XeDraw &d [[buffer(3)]],
                           device uint *sink [[buffer(0)]],

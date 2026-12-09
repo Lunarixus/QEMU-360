@@ -30,4 +30,21 @@ typedef struct XenosShaderInfo {
 char *xenos_msl_translate(const uint32_t *code, unsigned ndwords, bool pixel,
                           XenosShaderInfo *info);
 
+/*
+ * Memory export (eA/eM# writes): em has bit n set when the shader writes
+ * eM<n>; stream[] are the float constants (relative to the shader's
+ * constant base) that hold the export streams, from which the memory a
+ * draw can write is known before it runs.
+ */
+#define XENOS_MAX_MX_STREAMS 8
+
+typedef struct XenosMemExport {
+    uint8_t em;
+    uint8_t nstreams;
+    uint16_t stream[XENOS_MAX_MX_STREAMS];
+} XenosMemExport;
+
+void xenos_memexport_scan(const uint32_t *code, unsigned ndwords,
+                          XenosMemExport *mx);
+
 #endif

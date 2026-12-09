@@ -29,7 +29,8 @@ Emulated devices
   audio DMA engine.
 * XMA audio decoding, when QEMU is built with FFmpeg (``libavcodec``).
 * Xenos GPU: PM4 command processor, shader translation to the Metal
-  Shading Language, an emulated EDRAM, resolves, and display scan-out.
+  Shading Language (including memory export from shaders), an emulated
+  EDRAM, resolves, and display scan-out.
 * A wired Xbox 360 controller (``usb-x360pad``), fed from a game
   controller connected to the host (any controller macOS supports) or from
   the keyboard.

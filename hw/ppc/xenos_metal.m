@@ -136,6 +136,7 @@ typedef struct PendingDraw {
     bool cw_front;                  /* PA_SU_SC_MODE_CNTL face: CW is front */
     float blend[4];                 /* RB_BLEND_RED..ALPHA */
     float zbias, zslope;
+    bool vs_only;                   /* memory export only: no rasterization */
 } PendingDraw;
 
 static struct {
@@ -188,6 +189,9 @@ static struct {
     GArray *deferred;                       /* DeferredWrite */
     uint64_t commit_seq, done_seq;
     uint64_t cpu_posts;
+    GHashTable *mx_cache;                   /* shader hash -> XenosMemExport */
+    bool mx_draw;                           /* this draw exports to memory */
+    uint64_t mx_draws;
 } m;
 
 typedef struct DeferredWrite {
@@ -333,6 +337,9 @@ static id<MTLLibrary> compile_defs(const char *define, const uint32_t *code,
     }
     if (pixel && strstr(body, "io.killed = true")) {
         g_string_append(defs, "#define XE_PS_KILLS 1\n");     /* see xe_ps_hr */
+    }
+    if (strstr(body, "xe_memexport(")) {
+        g_string_append(defs, "#define XE_MEMEXPORT 1\n");    /* writes RAM */
     }
     NSString *src = [NSString stringWithFormat:@"#define %s 1\n%s%s\n%s",
                      define, defs->str, common_msl, body];
@@ -2419,6 +2426,10 @@ static void flush_draws(void)
 
         unsigned i = 0;
         while (i < m.npend) {
+            if (m.pend[i].vs_only) {
+                i++;                        /* memory export only */
+                continue;
+            }
             if (m.pend[i].hr) {
                 i = hr_pass(i);             /* host render targets */
                 continue;
@@ -2426,7 +2437,8 @@ static void flush_draws(void)
             unsigned ns = m.pend[i].nsamp, j;
             /* the pass only needs to cover what the scissors allow */
             NSUInteger rw = 64, rh = 64;
-            for (j = i; j < m.npend && m.pend[j].nsamp == ns && !m.pend[j].hr; j++) {
+            for (j = i; j < m.npend && m.pend[j].nsamp == ns && !m.pend[j].hr &&
+                        !m.pend[j].vs_only; j++) {
                 rw = MAX(rw, m.pend[j].sc.x + m.pend[j].sc.width);
                 rh = MAX(rh, m.pend[j].sc.y + m.pend[j].sc.height);
             }
@@ -3154,7 +3166,7 @@ static unsigned restart_corners(const XeDraw *d, const uint32_t *imm,
     return n;
 }
 
-bool xenos_metal_draw(XenosGPU *g, uint32_t initiator, const uint32_t *imm,
+static bool draw_body(XenosGPU *g, uint32_t initiator, const uint32_t *imm,
                       unsigned nimm, uint32_t index_base, uint32_t index_info)
 {
     uint32_t *R = g->regs;
@@ -3242,7 +3254,8 @@ bool xenos_metal_draw(XenosGPU *g, uint32_t initiator, const uint32_t *imm,
          * composed, skipping a mesh only hides it for a frame.
          * X360_SHADER_SKIP_QUADS=1: skip them too.
          */
-        m.shader_must_wait = count <= 4 && !CGETENV("X360_SHADER_SKIP_QUADS");
+        m.shader_must_wait = (count <= 4 && !CGETENV("X360_SHADER_SKIP_QUADS")) ||
+                             m.mx_draw;
         PsLib *hpl = NULL;
         if (want_hr) {
             /*
@@ -3501,6 +3514,169 @@ bool xenos_metal_draw(XenosGPU *g, uint32_t initiator, const uint32_t *imm,
 }
 
 /* ------------------------------------------------------------------ */
+/* memory export                                                       */
+
+static const XenosMemExport *mx_info(const uint32_t *code, unsigned n)
+{
+    uint64_t key = hash_code(code, n, 0x4d58);
+    XenosMemExport *mx = g_hash_table_lookup(m.mx_cache, &key);
+
+    if (!mx) {
+        uint64_t *k = g_new(uint64_t, 1);
+        *k = key;
+        mx = g_new0(XenosMemExport, 1);
+        if (code && n) {
+            xenos_memexport_scan(code, n, mx);
+        }
+        g_hash_table_insert(m.mx_cache, k, mx);
+    }
+    return mx;
+}
+
+/* bytes per element of a memory export format, 0 if unsupported */
+static unsigned mx_elem_bytes(unsigned fmt)
+{
+    switch (fmt) {
+    case 2: case 8: case 9:
+        return 1;
+    case 3: case 4: case 5: case 10: case 15: case 24: case 30:
+        return 2;
+    case 6: case 7: case 14: case 16: case 17: case 25: case 31: case 36:
+    case 50: case 54: case 55: case 56:
+        return 4;
+    case 26: case 32: case 37:
+        return 8;
+    case 38:
+        return 16;
+    }
+    return 0;
+}
+
+/*
+ * The guest memory a draw's exports can write, from the stream constants
+ * the shader builds eA from: textures decoded from it are stale afterwards.
+ */
+static void mx_mark(XenosGPU *g, const XenosMemExport *mx, bool pixel)
+{
+    uint32_t *R = g->regs;
+    unsigned base = R[pixel ? 0x2308 : 0x2307] & 0x1ff;
+
+    if (mx->em && !mx->nstreams) {
+        static bool warned;
+        if (!warned) {
+            warned = true;
+            qemu_log_mask(LOG_UNIMP, "xenos: memory export with an address "
+                          "not taken from a constant\n");
+        }
+    }
+    for (unsigned i = 0; i < mx->nstreams; i++) {
+        unsigned c = base + mx->stream[i];
+        if (c >= 512) {
+            continue;
+        }
+        const uint32_t *s = &R[0x4000 + c * 4];
+        if ((s[0] >> 30) != 1 || (s[2] >> 20) != 0x4b0 ||
+            (s[3] >> 23) != 0x96) {
+            continue;                           /* not set up as a stream */
+        }
+        unsigned bytes = mx_elem_bytes((s[2] >> 8) & 0x3f);
+        uint64_t len = (uint64_t)(s[3] & 0x7fffff) * bytes;
+        if (len) {
+            x360_ram_gpu_wrote((s[0] << 2) & 0x1fffffff,
+                               (uint32_t)MIN(len, 0x20000000ull));
+        }
+    }
+}
+
+/*
+ * A draw that rasterizes nothing (memory export draws often set no EDRAM
+ * mode, use point lists or are scissored away) still runs its vertex
+ * shader for the exports.
+ */
+static void mx_vs_only(XenosGPU *g, uint32_t initiator, const uint32_t *imm,
+                       unsigned nimm, uint32_t index_base, uint32_t index_info)
+{
+    unsigned srcsel = (initiator >> 6) & 3, count = initiator >> 16;
+    bool pending = false;
+
+    if (!count) {
+        return;
+    }
+    m.shader_must_wait = true;
+    id<MTLComputePipelineState> vs = get_vs(g, &pending);
+    if (!vs) {
+        return;
+    }
+    unsigned ninterp = MIN(((g->regs[0x2180] >> 20) & 0xf) + 1, 16u);
+    unsigned stride = 1 + ninterp;
+    uint32_t vbytes = count * stride * 16;
+    uint32_t ibytes = srcsel == 1 ? (nimm * 4 + 255) & ~255u : 0;
+    ensure_space(ST_BYTES + 256, vbytes + 256, ibytes);
+
+    PendingDraw p = { .vs = vs, .vs_only = true };
+    p.st_off = snapshot(g);
+    p.d.count = count;
+    p.d.prim = initiator & 0x3f;
+    p.d.index_mode = srcsel == 2 ? 2 : srcsel == 1 ? 1 : 0;
+    p.d.index32 = (initiator >> 11) & 1;
+    p.d.index_endian = (index_info >> 30) & 3;
+    p.d.index_base = index_base;
+    if (srcsel == 1) {
+        memcpy((uint8_t *)m.imm.contents + m.imm_used, imm, nimm * 4);
+        p.d.index_base = m.imm_used / 4;
+        m.imm_used += ibytes;
+    }
+    p.d.ninterp = ninterp;
+    p.d.stride = stride;
+    p.d.vtx_base = m.vtx_used / 16;
+    m.vtx_used += (vbytes + 255) & ~255u;
+    if (m.npend == m.cap) {
+        m.cap = m.cap ? m.cap * 2 : 256;
+        m.pend = g_renew(PendingDraw, m.pend, m.cap);
+    }
+    m.pend[m.npend++] = p;
+}
+
+bool xenos_metal_draw(XenosGPU *g, uint32_t initiator, const uint32_t *imm,
+                      unsigned nimm, uint32_t index_base, uint32_t index_info)
+{
+    if (!m.on) {
+        return false;
+    }
+    const XenosMemExport *vmx = mx_info(g->vs, g->vs_size);
+    const XenosMemExport *pmx = mx_info(g->ps, g->ps_size);
+    if (!vmx->em && !pmx->em) {
+        return draw_body(g, initiator, imm, nimm, index_base, index_info);
+    }
+    /*
+     * Exports write guest memory that later draws may fetch from (and
+     * earlier ones may still read): the draw gets a batch of its own, and
+     * its pipelines are never skipped.
+     */
+    @autoreleasepool {
+        flush_draws();
+        uint64_t queued = m.draws;
+        m.mx_draw = true;
+        bool ok = draw_body(g, initiator, imm, nimm, index_base, index_info);
+        m.mx_draw = false;
+        bool full = m.draws != queued;
+        if (!full && vmx->em) {
+            mx_vs_only(g, initiator, imm, nimm, index_base, index_info);
+            ok = true;
+        }
+        if (full || vmx->em) {
+            m.mx_draws++;
+            mx_mark(g, vmx, false);
+        }
+        if (full) {
+            mx_mark(g, pmx, true);
+        }
+        flush_draws();
+        return ok;
+    }
+}
+
+/* ------------------------------------------------------------------ */
 /* resolve                                                             */
 
 void xenos_metal_resolve(XenosGPU *g, int x0, int y0, int x1, int y1)
@@ -3715,6 +3891,9 @@ void xenos_metal_stats(char *buf, size_t len)
                       hr_swn[SW_OTHER]);
     }
     if (l + 40 < len) {
+        if (m.mx_draws) {
+            l += snprintf(buf + l, len - l, " memexport %" PRIu64, m.mx_draws);
+        }
         l += snprintf(buf + l, len - l, " cpuposts %" PRIu64 " commits", m.cpu_posts);
     }
     for (int i = 0; i < 4096 && l + 24 < len; i++) {
@@ -3899,6 +4078,7 @@ bool xenos_metal_init(XenosGPU *g, void *ram, size_t ram_size)
             archive_open();
         }
         m.vs_cache = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free, NULL);
+        m.mx_cache = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free, g_free);
         m.ps_cache = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free, NULL);
         /* the EDRAM lives in the Metal buffer; the CPU paths share it */
         g_free(g->edram);
