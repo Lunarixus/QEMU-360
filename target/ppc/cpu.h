@@ -868,6 +868,7 @@ enum {
     HFLAGS_BE = 9,   /* MSR_BE -- from elsewhere on embedded ppc */
     HFLAGS_SE = 10,  /* MSR_SE -- from elsewhere on embedded ppc */
     HFLAGS_XFE = 11, /* Xenon: MSR_FE0 | MSR_FE1 (FP exceptions can trap) */
+    HFLAGS_XFPX = 12, /* Xenon: FPSCR has RN != 0, NI or an enable bit */
     HFLAGS_FP = 13,  /* MSR_FP */
     HFLAGS_PR = 14,  /* MSR_PR */
     HFLAGS_PMCC0 = 15,  /* MMCR0 PMCC bit 0 */
@@ -1298,6 +1299,10 @@ struct CPUArchState {
     target_ulong lr;
     target_ulong ctr;
     uint32_t crf[8];       /* condition register */
+    uint64_t xrec_ras_sp;  /* xrec: top of the return ring (cpu->xrec_ras) */
+    uint64_t xrec_icnt;    /* xrec: guest insns run (X360_XREC_COUNT=1) */
+    uint64_t xrec_bcnt;    /* xrec: block entries (X360_XREC_COUNT=1) */
+    uint64_t xrec_xstat[8]; /* xrec: block exits by kind (X360_XREC_COUNT=1) */
 #if defined(TARGET_PPC64)
     target_ulong cfar;
 #endif
@@ -1413,6 +1418,7 @@ struct CPUArchState {
     /* SPE and Altivec share status as they'll never be used simultaneously */
     float_status vec_status;
     ppc_avr_t vmx128[96] QEMU_ALIGNED(16);  /* Xenon VR32-127 */
+    ppc_avr_t xrec_vtmp QEMU_ALIGNED(16);   /* xrec scratch "VR128" */
     float_status fp_status; /* Floating point execution context */
     target_ulong fpscr;     /* Floating point status and control register */
 

@@ -32,6 +32,7 @@
 #include "tcg/tcg-gvec-desc.h"
 
 #include "helper_regs.h"
+#include "exec/tb-flush.h"
 /*****************************************************************************/
 /* Fixed point operations helpers */
 
@@ -478,9 +479,17 @@ SATCVT(sd, uw, int64_t, uint32_t, 0, UINT32_MAX)
 #undef SATCVT
 #undef SATCVTU
 
+int xrec_vnj_off;
+
 void HELPER(mtvscr)(CPUPPCState *env, uint32_t vscr)
 {
     ppc_store_vscr(env, vscr);
+    if (!(vscr & (1u << VSCR_NJ)) && !qatomic_read(&xrec_vnj_off)) {
+        /* xrec's inline denormal flushing assumed NJ: retranslate */
+        qatomic_set(&xrec_vnj_off, 1);
+        fprintf(stderr, "xrec: guest cleared VSCR[NJ]: exact VMX denormals\n");
+        queue_tb_flush(env_cpu(env));
+    }
 }
 
 uint32_t HELPER(mfvscr)(CPUPPCState *env)

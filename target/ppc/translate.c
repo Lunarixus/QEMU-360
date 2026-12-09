@@ -21,6 +21,9 @@
 #include "qemu/osdep.h"
 #include "cpu.h"
 #include "internal.h"
+#ifndef CONFIG_USER_ONLY
+#include "xrec.h"
+#endif
 #include "exec/target_page.h"
 #include "tcg/tcg-op.h"
 #include "tcg/tcg-op-gvec.h"
@@ -163,6 +166,9 @@ void ppc_translate_init(void)
     cpu_access_type = tcg_global_mem_new_i32(tcg_env,
                                              offsetof(CPUPPCState, access_type),
                                              "access_type");
+#ifndef CONFIG_USER_ONLY
+    xrec_init();
+#endif
 }
 
 /* internal defines */

@@ -186,6 +186,14 @@ static uint32_t hreg_compute_hflags_value(CPUPPCState *env)
     if (env->xenon && (msr & ((1ull << MSR_FE0) | (1ull << MSR_FE1)))) {
         hflags |= 1 << HFLAGS_XFE;
     }
+    /*
+     * Native FP code (xrec) assumes round-to-nearest, no NI and no FP
+     * exception enables; blocks are keyed on this bit (ppc_store_fpscr
+     * recomputes it, the mtfs* translations end their block).
+     */
+    if (env->xenon && (env->fpscr & (FP_RN | FP_NI | FP_ENABLES))) {
+        hflags |= 1 << HFLAGS_XFPX;
+    }
 #endif
     if (env->spr[SPR_LPCR] & LPCR_HR) {
         hflags |= 1 << HFLAGS_HR;

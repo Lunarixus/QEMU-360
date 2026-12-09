@@ -255,4 +255,7 @@ void ppc_store_fpscr(CPUPPCState *env, target_ulong val)
     if (tcg_enabled()) {
         fpscr_set_rounding_mode(env);
     }
+    if (env->xenon) {
+        hreg_compute_hflags(env);       /* HFLAGS_XFPX */
+    }
 }

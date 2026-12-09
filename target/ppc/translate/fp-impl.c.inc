@@ -487,6 +487,14 @@ static bool trans_FMRGOW(DisasContext *ctx, arg_FMRGOW *a)
 
 /***                  Floating-Point status & ctrl register                ***/
 
+/* Xenon: FPSCR control bits may have changed (HFLAGS_XFPX): new block */
+static void xfpx_end(DisasContext *ctx)
+{
+    if (ctx->xenon && ctx->base.is_jmp == DISAS_NEXT) {
+        ctx->base.is_jmp = DISAS_EXIT_UPDATE;
+    }
+}
+
 /* mcrfs */
 static void gen_mcrfs(DisasContext *ctx)
 {
@@ -577,6 +585,7 @@ static bool trans_MFFSCE(DisasContext *ctx, arg_X_t *a)
     gen_reset_fpstatus();
     fpscr = place_from_fpscr(a->rt, UINT64_MAX);
     store_fpscr_masked(fpscr, FP_ENABLES, tcg_constant_i64(0), 0x0003);
+    xfpx_end(ctx);
     return true;
 }
 
@@ -593,6 +602,7 @@ static bool trans_MFFSCRN(DisasContext *ctx, arg_X_tb *a)
     gen_reset_fpstatus();
     fpscr = place_from_fpscr(a->rt, FP_DRN | FP_ENABLES | FP_NI | FP_RN);
     store_fpscr_masked(fpscr, FP_RN, t1, 0x0001);
+    xfpx_end(ctx);
     return true;
 }
 
@@ -624,6 +634,7 @@ static bool trans_MFFSCRNI(DisasContext *ctx, arg_X_imm2 *a)
     gen_reset_fpstatus();
     fpscr = place_from_fpscr(a->rt, FP_DRN | FP_ENABLES | FP_NI | FP_RN);
     store_fpscr_masked(fpscr, FP_RN, t1, 0x0001);
+    xfpx_end(ctx);
     return true;
 }
 
@@ -664,6 +675,7 @@ static void gen_mtfsb0(DisasContext *ctx)
     gen_reset_fpstatus();
     if (likely(crb != FPSCR_FEX && crb != FPSCR_VX)) {
         gen_helper_fpscr_clrbit(tcg_env, tcg_constant_i32(crb));
+        xfpx_end(ctx);
     }
     if (unlikely(Rc(ctx->opcode) != 0)) {
         tcg_gen_trunc_tl_i32(cpu_crf[1], cpu_fpscr);
@@ -691,6 +703,7 @@ static void gen_mtfsb1(DisasContext *ctx)
     }
     /* We can raise a deferred exception */
     gen_helper_fpscr_check_status(tcg_env);
+    xfpx_end(ctx);
 }
 
 /* mtfsf */
@@ -727,6 +740,7 @@ static void gen_mtfsf(DisasContext *ctx)
     }
     /* We can raise a deferred exception */
     gen_helper_fpscr_check_status(tcg_env);
+    xfpx_end(ctx);
 }
 
 /* mtfsfi */
@@ -756,6 +770,7 @@ static void gen_mtfsfi(DisasContext *ctx)
     }
     /* We can raise a deferred exception */
     gen_helper_fpscr_check_status(tcg_env);
+    xfpx_end(ctx);
 }
 
 /*

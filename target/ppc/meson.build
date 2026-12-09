@@ -49,6 +49,7 @@ ppc_system_ss.add(files(
 ))
 ppc_system_ss.add(when: 'CONFIG_TCG', if_true: files(
   'mmu_helper.c',
+  'xrec.c',
 ), if_false: files(
   'tcg-stub.c',
 ))
