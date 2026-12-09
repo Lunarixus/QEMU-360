@@ -18,6 +18,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "exec/x360-stats.h"
 
 #include "trace.h"
 #include "disas/disas.h"
@@ -394,12 +395,40 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
         goto buffer_overflow;
     }
     tb->tc.size = gen_code_size;
+    X360_STAT(cpu, XS_TB_GEN);
 
     /*
      * For CF_PCREL, attribute all executions of the generated code
      * to its first mapping.
      */
     perf_report_code(s.pc, tb, tcg_splitwx_to_rx(gen_code_buf));
+    {
+        /*
+         * X360_TBMAP=<file>: "host_start size guest_pc" per new TB, to map
+         * the anonymous JIT frames of a macOS `sample` back to guest code.
+         * -perfmap is Linux-only.
+         */
+        static FILE *tbmap;
+        static int tbmap_on = -1;
+        if (unlikely(tbmap_on < 0)) {
+            const char *f = getenv("X360_TBMAP");
+            tbmap = f ? fopen(f, "w") : NULL;
+            tbmap_on = tbmap != NULL;
+        }
+        if (unlikely(tbmap_on)) {
+            static QemuMutex lock;
+            static bool init;
+            if (!init) {            /* first TB is made before vCPUs run */
+                qemu_mutex_init(&lock);
+                init = true;
+            }
+            qemu_mutex_lock(&lock);
+            fprintf(tbmap, "%" PRIxPTR " %x %" PRIx64 "\n",
+                    (uintptr_t)tcg_splitwx_to_rx(gen_code_buf),
+                    gen_code_size, (uint64_t)s.pc);
+            qemu_mutex_unlock(&lock);
+        }
+    }
 
     if (qemu_loglevel_mask(CPU_LOG_TB_OUT_ASM) &&
         qemu_log_in_addr_range(s.pc)) {

@@ -2920,6 +2920,36 @@ static MemTxResult subpage_read(void *opaque, hwaddr addr, uint64_t *data,
     MemTxResult res;
 
     trace_subpage_read(subpage, len, addr);
+    {
+        /* X360_MMIO_STATS=1: subpage reads by address (racy, diagnostics) */
+        static int on = -1;
+        static struct { hwaddr a; uint64_t n; } tab[64];
+        static uint64_t total;
+        if (on < 0) {
+            on = getenv("X360_MMIO_STATS") != NULL;
+        }
+        if (on) {
+            hwaddr a = addr + subpage->base;
+            for (int i = 0; i < 64; i++) {
+                if (tab[i].a == a || !tab[i].n) {
+                    tab[i].a = a;
+                    tab[i].n++;
+                    break;
+                }
+            }
+            if ((++total & 0xffff) == 0) {
+                fprintf(stderr, "subpage rd:");
+                for (int i = 0; i < 64 && tab[i].n; i++) {
+                    if (tab[i].n > 500) {
+                        fprintf(stderr, " %" PRIx64 "=%" PRIu64,
+                                (uint64_t)tab[i].a, tab[i].n);
+                    }
+                    tab[i].n = 0;
+                }
+                fprintf(stderr, "\n");
+            }
+        }
+    }
     res = flatview_read(subpage->fv, addr + subpage->base, attrs, buf, len);
     if (res) {
         return res;

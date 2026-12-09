@@ -18,6 +18,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "exec/x360-stats.h"
 #include "qemu/qemu-print.h"
 #include "qapi/error.h"
 #include "qapi/type-helpers.h"
@@ -227,6 +228,37 @@ static TranslationBlock *tb_htable_lookup(CPUState *cpu, TCGTBCPUState s)
  *
  * Returns: an existing translation block or NULL.
  */
+/* Xbox 360 perf counter: [1] = jump cache misses (X360_PERF); [0] unused */
+uint64_t x360_jc_stat[2];
+uint64_t x360_stats[8][16];
+/* guest PCs where TBs exit without chaining (X360_PERF), per vCPU */
+uint64_t x360_nochain_pc[8][64], x360_nochain_cnt[8][64];
+
+static void x360_nochain_note(CPUState *cpu)
+{
+    static int on = -1;
+    if (unlikely(on < 0)) {
+        on = getenv("X360_PERF") != NULL;
+    }
+    if (!on) {
+        return;
+    }
+    uint64_t pc = cpu->cc->get_pc(cpu);
+    unsigned c = cpu->cpu_index & 7, h = (unsigned)(pc >> 2) % 61;
+    for (int i = 0; i < 64; i++, h = (h + 1) & 63) {
+        if (!x360_nochain_cnt[c][h] || x360_nochain_pc[c][h] == pc) {
+            x360_nochain_pc[c][h] = pc;
+            x360_nochain_cnt[c][h]++;
+            return;
+        }
+    }
+}
+
+const char *const x360_stat_names[XS_N] = {
+    "exec", "exitreq", "nochain", "intr", "excp", "tbgen", "lookup",
+    "lookupmiss", "tlbfill", "victim", "flushall", "flushpage", "flushrange",
+};
+
 static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
 {
     TranslationBlock *tb;
@@ -247,6 +279,7 @@ static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
                tb_cflags(tb) == s.cflags)) {
         goto hit;
     }
+    qatomic_inc(&x360_jc_stat[1]);
 
     tb = tb_htable_lookup(cpu, s);
     if (tb == NULL) {
@@ -396,7 +429,9 @@ const void *HELPER(lookup_tb_ptr)(CPUArchState *env)
     }
 
     tb = tb_lookup(cpu, s);
+    X360_STAT(cpu, XS_LOOKUP_PTR);
     if (tb == NULL) {
+        X360_STAT(cpu, XS_LOOKUP_MISS);
         return tcg_code_gen_epilogue;
     }
 
@@ -452,6 +487,13 @@ cpu_tb_exec(CPUState *cpu, TranslationBlock *itb, int *tb_exit)
      */
     last_tb = tcg_splitwx_to_rw((void *)(ret & ~TB_EXIT_MASK));
     *tb_exit = ret & TB_EXIT_MASK;
+    X360_STAT(cpu, XS_EXEC_TB);
+    if (*tb_exit == TB_EXIT_REQUESTED) {
+        X360_STAT(cpu, XS_EXIT_REQ);
+    } else if (!(ret & ~TB_EXIT_MASK)) {
+        X360_STAT(cpu, XS_EXIT_NOCHAIN);
+        x360_nochain_note(cpu);
+    }
 
     trace_exec_tb_exit(last_tb, *tb_exit);
 
@@ -696,6 +738,9 @@ static inline void cpu_handle_debug_exception(CPUState *cpu)
 
 static inline bool cpu_handle_exception(CPUState *cpu, int *excp)
 {
+    if (cpu->exception_index >= 0) {
+        X360_STAT(cpu, XS_EXCP);
+    }
     if (cpu->exception_index < 0) {
 #ifndef CONFIG_USER_ONLY
         if (replay_has_exception()
@@ -847,6 +892,7 @@ static inline bool cpu_handle_interrupt(CPUState *cpu,
              * and via longjmp via cpu_loop_exit.
              */
             if (tcg_ops->cpu_exec_interrupt(cpu, interrupt_request)) {
+                X360_STAT(cpu, XS_INTR);
                 if (!tcg_ops->need_replay_interrupt ||
                     tcg_ops->need_replay_interrupt(interrupt_request)) {
                     replay_interrupt();

@@ -180,6 +180,7 @@ F: scripts/decodetree.py
 F: docs/devel/decodetree.rst
 F: docs/devel/tcg*
 F: include/exec/tb-flush.h
+F: include/exec/x360-stats.h
 F: include/exec/helper*.h
 F: include/exec/helper*.h.inc
 F: include/exec/helper-info.c.inc

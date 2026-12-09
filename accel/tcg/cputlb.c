@@ -18,6 +18,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "exec/x360-stats.h"
 #include "qemu/main-loop.h"
 #include "qemu/target-info.h"
 #include "accel/tcg/cpu-loop.h"
@@ -126,8 +127,11 @@ static void tlb_window_reset(CPUTLBDesc *desc, int64_t ns,
     desc->window_max_entries = max_entries;
 }
 
+uint64_t x360_jc_clears;                /* X360_PERF */
+
 static void tb_jmp_cache_clear_page(CPUState *cpu, vaddr page_addr)
 {
+    qatomic_inc(&x360_jc_clears);
     CPUJumpCache *jc = cpu->tb_jmp_cache;
     int i, i0;
 
@@ -352,6 +356,7 @@ static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
     MMUIdxMap all_dirty, work, to_clean;
     int64_t now = get_clock_realtime();
 
+    X360_STAT(cpu, XS_FLUSH_ALL);
     assert_cpu_is_self_or_stopped(cpu);
 
     qemu_spin_lock(&cpu->neg.tlb.c.lock);
@@ -504,6 +509,7 @@ static void tlb_flush_page_by_mmuidx_async_0(CPUState *cpu,
                                              vaddr addr,
                                              MMUIdxMap idxmap)
 {
+    X360_STAT(cpu, XS_FLUSH_PAGE);
     int mmu_idx;
     bool flush_all = false;
 
@@ -688,6 +694,7 @@ typedef struct {
 static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
                                               TLBFlushRangeData d)
 {
+    X360_STAT(cpu, XS_FLUSH_RANGE);
     bool flush_all = false;
     int mmu_idx;
 
@@ -1205,6 +1212,7 @@ static bool tlb_fill_align(CPUState *cpu, vaddr addr, MMUAccessType type,
     const TCGCPUOps *ops = cpu->cc->tcg_ops;
     CPUTLBEntryFull full;
 
+    X360_STAT(cpu, XS_TLB_FILL);
     if (ops->tlb_fill_align) {
         if (ops->tlb_fill_align(cpu, &full, addr, type, mmu_idx,
                                 memop, size, probe, ra)) {
@@ -1310,6 +1318,7 @@ static bool victim_tlb_hit(CPUState *cpu, size_t mmu_idx, size_t index,
             CPUTLBEntryFull *f2 = &cpu->neg.tlb.d[mmu_idx].vfulltlb[vidx];
             CPUTLBEntryFull tmpf;
             tmpf = *f1; *f1 = *f2; *f2 = tmpf;
+            X360_STAT(cpu, XS_TLB_VICTIM);
             return true;
         }
     }
@@ -1899,6 +1908,43 @@ static void *atomic_mmu_lookup(CPUState *cpu, vaddr addr, MemOpIdx oi,
  */
 
 /*
+ * X360_MMIO_STATS=1: every 2^16 BQL-taking MMIO accesses, print the
+ * regions they went to (racy counters, diagnostics only).
+ */
+static void mmio_bql_stat(MemoryRegion *mr)
+{
+    static int on = -1;
+    static struct { MemoryRegion *mr; uint64_t n; } tab[32];
+    static uint64_t total;
+
+    if (on < 0) {
+        on = getenv("X360_MMIO_STATS") != NULL;
+    }
+    if (!on) {
+        return;
+    }
+    for (int i = 0; i < 32; i++) {
+        if (tab[i].mr == mr || !tab[i].mr) {
+            tab[i].mr = mr;
+            tab[i].n++;
+            break;
+        }
+    }
+    if ((++total & ((1 << 16) - 1)) == 0) {
+        fprintf(stderr, "mmio bql:");
+        for (int i = 0; i < 32 && tab[i].mr; i++) {
+            fprintf(stderr, " %s@%" PRIx64 "/%s=%" PRIu64,
+                    memory_region_name(tab[i].mr), (uint64_t)tab[i].mr->addr,
+                    tab[i].mr->container ?
+                        memory_region_name(tab[i].mr->container) : "-",
+                    tab[i].n);
+            tab[i].n = 0;
+        }
+        fprintf(stderr, "\n");
+    }
+}
+
+/*
  * Whether a TCG access to @mr may run without the BQL.  Lockless regions
  * handle their own locking.
  */
@@ -1908,8 +1954,12 @@ static inline bool mmio_needs_bql(MemoryRegion *mr, hwaddr offset)
         const char *e = getenv("X360_MMIO_LF");
         tcg_lockless_mmio = !e || atoi(e) != 0;
     }
-    return !memory_region_lockless_at(mr, offset) || icount_enabled() ||
-           !qatomic_read(&tcg_lockless_mmio);
+    bool r = !memory_region_lockless_at(mr, offset) || icount_enabled() ||
+             !qatomic_read(&tcg_lockless_mmio);
+    if (r) {
+        mmio_bql_stat(mr);
+    }
+    return r;
 }
 
 /**
