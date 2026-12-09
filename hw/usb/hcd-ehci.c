@@ -1264,6 +1264,11 @@ static int ehci_init_transfer(EHCIPacket *p)
     bytes  = get_field(p->qtd.token, QTD_TOKEN_TBYTES);
     offset = p->qtd.bufptr[0] & ~QTD_BUFPTR_MASK;
     qemu_sglist_init(&p->sgl, p->queue->ehci->device, 5, p->queue->ehci->as);
+    if (getenv("X360_DMACHECK") && atoi(getenv("X360_DMACHECK")) > 1) {
+        fprintf(stderr, "ehci: qtd @%08" PRIx64 " token %08x buf %08x %08x "
+                "%08x\n", p->qtdaddr, p->qtd.token, p->qtd.bufptr[0],
+                p->qtd.bufptr[1], p->qtd.bufptr[2]);
+    }
 
     while (bytes > 0) {
         if (cpage > 4) {
@@ -1282,6 +1287,19 @@ static int ehci_init_transfer(EHCIPacket *p)
             cpage++;
         }
 
+        if (page < 0x40000 && getenv("X360_DMACHECK")) {
+            uint32_t now[8] = { 0 };
+            get_dwords(p->queue->ehci, NLPTR_GET(p->qtdaddr), now, 8);
+            fprintf(stderr, "ehci: DMA to low memory 0x%" PRIx64 " len %u "
+                    "(cpage %u bufptr %08x %08x %08x %08x %08x token %08x) "
+                    "qtd @%08x qh @%08x; in memory now: next %08x alt %08x "
+                    "token %08x buf %08x %08x %08x\n",
+                    (uint64_t)page, plen, cpage, p->qtd.bufptr[0],
+                    p->qtd.bufptr[1], p->qtd.bufptr[2], p->qtd.bufptr[3],
+                    p->qtd.bufptr[4], p->qtd.token, (uint32_t)p->qtdaddr,
+                    (uint32_t)p->queue->qhaddr, now[0], now[1], now[2],
+                    now[3], now[4], now[5]);
+        }
         qemu_sglist_add(&p->sgl, page, plen);
         bytes -= plen;
     }
@@ -1410,6 +1428,26 @@ static void ehci_execute_complete(EHCIQueue *q)
     }
 }
 
+/*
+ * X360_USBTRACE: name of a USB transfer-return code, so the trace shows
+ * whether a qTD went async / NAK / stalled.
+ */
+static const char *x360_usb_retstr(int status)
+{
+    switch (status) {
+    case USB_RET_SUCCESS:           return "SUCCESS";
+    case USB_RET_NODEV:             return "NODEV";
+    case USB_RET_NAK:               return "NAK";
+    case USB_RET_STALL:             return "STALL";
+    case USB_RET_BABBLE:            return "BABBLE";
+    case USB_RET_IOERROR:           return "IOERROR";
+    case USB_RET_ASYNC:             return "ASYNC";
+    case USB_RET_ADD_TO_QUEUE:      return "ADD_TO_QUEUE";
+    case USB_RET_REMOVE_FROM_QUEUE: return "REMOVE_FROM_QUEUE";
+    default:                        return "?";
+    }
+}
+
 /* 4.10.3 returns "again" */
 static int ehci_execute(EHCIPacket *p, const char *action)
 {
@@ -1459,6 +1497,20 @@ static int ehci_execute(EHCIPacket *p, const char *action)
     trace_usb_ehci_packet_submit(p->queue->qhaddr, p->qtd.next, p->qtdaddr,
                                  p->pid, p->packet.iov.size, endp,
                                  p->packet.status, p->packet.actual_length);
+
+    if (getenv("X360_USBTRACE")) {
+        fprintf(stderr, "ehci: SUBMIT qtd @%08x qh @%08x ep%d %-3s active=%d "
+                "tbytes=%u cpage=%u bufptr0=%08x iov=%zu -> %s actual=%u (%s)\n",
+                (uint32_t)p->qtdaddr, (uint32_t)p->queue->qhaddr, endp,
+                p->pid == USB_TOKEN_IN ? "IN" :
+                p->pid == USB_TOKEN_OUT ? "OUT" : "STP",
+                (p->qtd.token & QTD_TOKEN_ACTIVE) ? 1 : 0,
+                get_field(p->qtd.token, QTD_TOKEN_TBYTES),
+                get_field(p->qtd.token, QTD_TOKEN_CPAGE),
+                p->qtd.bufptr[0], p->packet.iov.size,
+                x360_usb_retstr(p->packet.status),
+                p->packet.actual_length, action);
+    }
 
     if (p->packet.actual_length > BUFF_SIZE) {
         qemu_log_mask(LOG_GUEST_ERROR,
@@ -2105,6 +2157,18 @@ static int ehci_state_writeback(EHCIQueue *q)
     put_dwords(q->ehci, addr + 3 * sizeof(uint32_t), qtd + 3, 1);
     /* Then write back the token, clearing the 'active' bit */
     put_dwords(q->ehci, addr + 2 * sizeof(uint32_t), qtd + 2, 1);
+
+    if (getenv("X360_USBTRACE")) {
+        uint32_t tok = q->qh.token;
+        fprintf(stderr, "ehci: RETIRE qtd @%08x token=%08x status=%02x "
+                "active=%d halt=%d residue=%u cpage=%u\n",
+                (uint32_t)p->qtdaddr, tok, tok & 0xff,
+                (tok & QTD_TOKEN_ACTIVE) ? 1 : 0,
+                (tok & QTD_TOKEN_HALT) ? 1 : 0,
+                get_field(tok, QTD_TOKEN_TBYTES),
+                get_field(tok, QTD_TOKEN_CPAGE));
+    }
+
     ehci_free_packet(p);
 
     /*
