@@ -12,7 +12,12 @@
 #include "qemu/rcu.h"
 #include "exec/cpu-common.h"
 
-#define TB_JMP_CACHE_BITS 12
+/*
+ * Large guest programs overflow a 4K-entry cache; 32K entries with 256
+ * slots per guest page (tb-hash.h) keep indirect-branch lookups out of the
+ * global hash table.
+ */
+#define TB_JMP_CACHE_BITS 15
 #define TB_JMP_CACHE_SIZE (1 << TB_JMP_CACHE_BITS)
 
 /*
